@@ -1,5 +1,5 @@
 // src/components/report/IppReportWizard.tsx
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   db,
   InspectorRepository,
@@ -10,6 +10,7 @@ import { getConfigByCode } from '../../report-configs/registry';
 import { calculateCrossSectionFromSigmat } from '../../report-configs/penyalur-petir/formulas';
 import { FormulaEngine } from '../../engines/FormulaEngine';
 import { ImageCompressor } from '../../engines/ImageCompressor';
+import { compressFileToDataUrl } from '../../utils/photoCompressor';
 import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
 import {
@@ -18,6 +19,19 @@ import {
   parseGroundingResistanceList,
   estimateJsonPayloadBytes,
 } from '../../utils/reportHelpers';
+import {
+  formatTechnicalSymbolsLive,
+  togglePlusMinusPrefix,
+  appendUnitIfMissing,
+} from '../../utils/symbolFormatter';
+import {
+  loadClientAutoFillCatalog,
+  suggestLocalReportNumber,
+  getLastInspectorId,
+  saveLastInspectorId,
+  type ClientAutoFillEntry,
+} from '../../utils/reportAutoFill';
+import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
@@ -32,6 +46,7 @@ import {
   getJointDocPhoto,
   getOrderedDocPhotos,
   initDocPhotos,
+  normalizeSequentialOrders,
   resolveDocPhotoDataUrl,
   type DocPhotoItemState,
 } from './DocumentationPhotoPicker';
@@ -53,11 +68,11 @@ interface GroundingPointInput {
 function parseGroundingPointsFromStr(str: string): GroundingPointInput[] {
   const raw = String(str || '').trim();
   if (!raw) {
-    return [{ pointName: 'Titik 1 (Bak Kontrol 1)', resistanceValue: '', pointRemarks: 'Memenuhi (<= 5 Ohm)' }];
+    return [{ pointName: 'Titik 1 (Bak Kontrol 1)', resistanceValue: '', pointRemarks: 'Memenuhi (≤ 5 Ω)' }];
   }
   const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
   if (parts.length === 0) {
-    return [{ pointName: 'Titik 1 (Bak Kontrol 1)', resistanceValue: '', pointRemarks: 'Memenuhi (<= 5 Ohm)' }];
+    return [{ pointName: 'Titik 1 (Bak Kontrol 1)', resistanceValue: '', pointRemarks: 'Memenuhi (≤ 5 Ω)' }];
   }
   return parts.map((val, idx) => {
     const num = Number(val.replace(',', '.'));
@@ -65,7 +80,7 @@ function parseGroundingPointsFromStr(str: string): GroundingPointInput[] {
     return {
       pointName: `Titik ${idx + 1}`,
       resistanceValue: val,
-      pointRemarks: !isNaN(num) ? (pass ? 'Memenuhi (<= 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : '',
+      pointRemarks: !isNaN(num) ? (pass ? 'Memenuhi (≤ 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : '',
     };
   });
 }
@@ -122,12 +137,38 @@ export function IppReportWizard({
     initialReportData?.generalData?.skpPerusahaanImage || ''
   );
 
-  // --- STEP 1: DATA UMUM & ACCORDION ---
-  const [openAccordion, setOpenAccordion] = useState<'identitas' | 'dimensi' | 'konstruksi'>('identitas');
+  // --- STEP 1: DATA UMUM, MULTI-ACCORDION & AUTO-FILL ---
+  const [openSections, setOpenSections] = useState<{ identitas: boolean; dimensi: boolean; konstruksi: boolean }>({
+    identitas: true,
+    dimensi: true,
+    konstruksi: true,
+  });
   const [reportNumber, setReportNumber] = useState<string>(
     initialReportData?.reportNumber || ''
   );
   const [autoNumberLoading, setAutoNumberLoading] = useState(false);
+  const [savedReportId, setSavedReportId] = useState<number | null>(reportId);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNotice = (type: 'success' | 'info' | 'error', text: string) => {
+    setUiNotice({ type, text });
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setUiNotice(null), 4500);
+  };
+  useEffect(() => () => { if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current); }, []);
+
+  // Katalog Auto-Fill Perusahaan & Laporan Sebelumnya
+  const [clientCatalog, setClientCatalog] = useState<ClientAutoFillEntry[]>([]);
+  const [showClientSuggest, setShowClientSuggest] = useState(false);
+  const [matchedPrevIpp, setMatchedPrevIpp] = useState<any>(null);
+
+  // Filter & Collapse Checklist Step 2
+  const [checklistOnlyFaults, setChecklistOnlyFaults] = useState(false);
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [narrativeSyncedSnapshot, setNarrativeSyncedSnapshot] = useState<string>('');
+  const ocrFileInputRef = useRef<HTMLInputElement>(null);
 
   const unitData = selectedInspection?.unitData || {};
   const [formData, setFormData] = useState<Record<string, any>>(() => {
@@ -150,7 +191,7 @@ export function IppReportWizard({
       jumlahElektrodaPembumian: unitData.jumlahElektrodaPembumian || unitData.jumlahTitikGrounding || '1 buah',
       radiusPerlindungan: unitData.radiusPerlindungan || '',
       jumlahDownConductor: unitData.jumlahDownConductor || '1 buah',
-      jenisDownConductor: unitData.jenisDownConductor || 'BC 50 mm2',
+      jenisDownConductor: unitData.jenisDownConductor || 'BC 50 mm²',
       diameterTiangPenerima: unitData.diameterTiangPenerima || '2 Inch',
       luasBangunan: unitData.luasBangunan || '-',
       jenisKonstruksi: unitData.jenisKonstruksi || 'Coran',
@@ -310,18 +351,141 @@ export function IppReportWizard({
       if (list.length > 0) {
         setSelectedInspectorId((prev) => {
           if (prev) return prev;
-          const matched = initialReportData?.generalData?.inspectorName
-            ? list.find((i) => i.name === initialReportData.generalData.inspectorName)
-            : list[0];
-          return matched ? matched.id : '';
+          if (initialReportData?.generalData?.inspectorName) {
+            const matched = list.find((i) => i.name === initialReportData.generalData.inspectorName);
+            if (matched) return matched.id;
+          }
+          const remembered = getLastInspectorId();
+          if (remembered && list.some((i) => i.id === remembered)) return remembered;
+          return list[0].id;
         });
       }
     };
     initInspectors();
+    loadClientAutoFillCatalog().then((cat) => {
+      if (!cancelled) setClientCatalog(cat);
+    });
     return () => {
       cancelled = true;
     };
   }, [apiBase, initialReportData]);
+
+  // Deteksi otomatis bila PT yang diketik punya laporan IPP sebelumnya (untuk 1-klik Auto-Fill)
+  useEffect(() => {
+    const cleanName = String(formData.companyName || '').trim().toLowerCase();
+    if (!cleanName || clientCatalog.length === 0) {
+      setMatchedPrevIpp(null);
+      return;
+    }
+    const found = clientCatalog.find((c) => c.name.toLowerCase() === cleanName);
+    if (found?.lastIppReport && found.lastIppReport.id !== savedReportId) {
+      setMatchedPrevIpp(found.lastIppReport);
+    } else {
+      setMatchedPrevIpp(null);
+    }
+  }, [formData.companyName, clientCatalog, savedReportId]);
+
+  const filteredClientSuggestions = useMemo(() => {
+    const q = String(formData.companyName || '').trim().toLowerCase();
+    if (!q) return clientCatalog.slice(0, 6);
+    return clientCatalog
+      .filter((c) => c.name.toLowerCase().includes(q) || c.address.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [clientCatalog, formData.companyName]);
+
+  const handleSelectClientAutoFill = (entry: ClientAutoFillEntry) => {
+    setFormData((prev) => ({
+      ...prev,
+      companyName: entry.name,
+      companyAddress: entry.address || prev.companyAddress,
+    }));
+    setShowClientSuggest(false);
+    if (entry.address) {
+      showNotice('info', `Auto-fill alamat untuk ${entry.name}.`);
+    }
+  };
+
+  const handleApplyPreviousIppData = (prevRep: any) => {
+    const tech = prevRep?.technicalData || {};
+    const gen = prevRep?.generalData || {};
+    setFormData((prev) => ({
+      ...prev,
+      companyAddress: gen.companyAddress || prev.companyAddress,
+      jenisAlat: tech.jenisAlat || prev.jenisAlat,
+      jenisPenyalurPetir: tech.jenisPenyalurPetir || prev.jenisPenyalurPetir,
+      bentukPenerima: tech.bentukPenerima || prev.bentukPenerima,
+      merkType: tech.merkType || prev.merkType,
+      tahunPemasangan: tech.tahunPemasangan || prev.tahunPemasangan,
+      tinggiTiangPenerima: tech.tinggiTiangPenerima || prev.tinggiTiangPenerima,
+      tinggiBangunan: tech.tinggiBangunan || prev.tinggiBangunan,
+      jumlahAirTerminal: tech.jumlahAirTerminal || prev.jumlahAirTerminal,
+      jumlahBoxKontrol: tech.jumlahBoxKontrol || prev.jumlahBoxKontrol,
+      jumlahElektrodaPembumian: tech.jumlahElektrodaPembumian || prev.jumlahElektrodaPembumian,
+      radiusPerlindungan: tech.radiusPerlindungan || prev.radiusPerlindungan,
+      jumlahDownConductor: tech.jumlahDownConductor || prev.jumlahDownConductor,
+      jenisDownConductor: tech.jenisDownConductor || prev.jenisDownConductor,
+      diameterTiangPenerima: tech.diameterTiangPenerima || prev.diameterTiangPenerima,
+      luasBangunan: tech.luasBangunan || prev.luasBangunan,
+      jenisKonstruksi: tech.jenisKonstruksi || prev.jenisKonstruksi,
+      atapBangunan: tech.atapBangunan || prev.atapBangunan,
+      dindingBangunan: tech.dindingBangunan || prev.dindingBangunan,
+      lantaiBangunan: tech.lantaiBangunan || prev.lantaiBangunan,
+      lokasiPemasangan: tech.lokasiPemasangan || prev.lokasiPemasangan,
+      measuringTool: tech.measuringTool || prev.measuringTool,
+    }));
+    showNotice('success', `Spesifikasi teknis & konstruksi berhasil disalin dari laporan ${prevRep.reportNumber || 'sebelumnya'}.`);
+  };
+
+  const handleApplyIppPreset = (preset: 'elektrostatis' | 'konvensional') => {
+    if (preset === 'elektrostatis') {
+      setFormData((prev) => ({
+        ...prev,
+        jenisPenyalurPetir: 'Elektrostatis',
+        bentukPenerima: 'Bulat Runcing',
+        radiusPerlindungan: prev.radiusPerlindungan || '70 Meter',
+        tinggiTiangPenerima: prev.tinggiTiangPenerima || '± 5 meter',
+        jumlahAirTerminal: '1 unit',
+        jumlahBoxKontrol: '1 unit',
+        jumlahElektrodaPembumian: '1 buah',
+        jumlahDownConductor: '1 buah',
+        jenisDownConductor: 'BC 50 mm²',
+        diameterTiangPenerima: '2 Inch',
+        jenisKonstruksi: 'Coran',
+        atapBangunan: 'Coran',
+        dindingBangunan: 'Tembokan',
+        lantaiBangunan: 'Coran',
+        measuringTool: 'Earth Tester Merk Kyoritsu',
+      }));
+      showNotice('success', 'Preset Gedung Elektrostatis diterapkan.');
+    } else {
+      setFormData((prev) => ({
+        ...prev,
+        jenisPenyalurPetir: 'Konvensional',
+        bentukPenerima: 'Runcing',
+        merkType: 'Splitzen Tembaga',
+        radiusPerlindungan: prev.radiusPerlindungan || 'Sudut Proteksi 112°',
+        tinggiTiangPenerima: prev.tinggiTiangPenerima || '± 3 meter',
+        jumlahAirTerminal: '2 unit',
+        jumlahBoxKontrol: '1 unit',
+        jumlahElektrodaPembumian: '1 buah',
+        jumlahDownConductor: '1 buah',
+        jenisDownConductor: 'BC 50 mm²',
+        diameterTiangPenerima: '1.5 Inch',
+        jenisKonstruksi: 'Baja',
+        atapBangunan: 'Spandek',
+        dindingBangunan: 'Tembokan',
+        lantaiBangunan: 'Coran',
+        measuringTool: 'Earth Tester Merk Kyoritsu',
+      }));
+      showNotice('success', 'Preset Pabrik / Gudang Konvensional diterapkan.');
+    }
+  };
+
+  const handleLocalFormatNumber = async () => {
+    const suggested = await suggestLocalReportNumber('IPP', formData.reportDate);
+    setReportNumber(suggested);
+    showNotice('success', `Nomor laporan disusun otomatis: ${suggested}`);
+  };
 
   const handleSyncInspectors = async () => {
     setSyncingInspectors(true);
@@ -368,8 +532,11 @@ export function IppReportWizard({
         throw new Error(data.error || 'Gagal mengambil nomor urut otomatis.');
       }
       setReportNumber(data.fullReportNumber);
+      showNotice('success', `Nomor laporan dialokasikan: ${data.fullReportNumber}`);
     } catch (err: any) {
-      alert(`Auto Nomor gagal: ${err.message}. Silakan ketik nomor laporan secara manual.`);
+      const localFallback = await suggestLocalReportNumber('IPP', formData.reportDate);
+      setReportNumber(localFallback);
+      showNotice('info', `Server nomor antrean sibuk (${err.message}). Menggunakan saran lokal: ${localFallback}`);
     } finally {
       setAutoNumberLoading(false);
     }
@@ -403,11 +570,11 @@ export function IppReportWizard({
   // --- AUTO-MIRROR DATA UMUM -> CHECKLIST REMARKS ---
   const buildAutoMirrorMap = (fd: Record<string, any>): Record<string, string> => ({
     'A.1': fd.bentukPenerima ? `${fd.bentukPenerima}` : '',
-    'A.2': fd.radiusPerlindungan ? `${fd.radiusPerlindungan}${String(fd.radiusPerlindungan).toLowerCase().includes('meter') ? '' : ' Meter'}` : '',
+    'A.2': fd.radiusPerlindungan ? `${fd.radiusPerlindungan}${String(fd.radiusPerlindungan).toLowerCase().includes('meter') || String(fd.radiusPerlindungan).includes('°') ? '' : ' Meter'}` : '',
     'A.3': fd.tinggiTiangPenerima ? (String(fd.tinggiTiangPenerima).includes('±') ? String(fd.tinggiTiangPenerima) : `± ${fd.tinggiTiangPenerima}${String(fd.tinggiTiangPenerima).toLowerCase().includes('meter') ? '' : ' meter'}`) : '',
     'A.4': fd.jumlahAirTerminal ? `${fd.jumlahAirTerminal}` : '',
     'B.1': fd.jumlahDownConductor ? `${fd.jumlahDownConductor}` : '',
-    'B.3': fd.luasPenampangHitung ? `${fd.luasPenampangHitung} mm2` : '',
+    'B.3': fd.luasPenampangHitung ? `${fd.luasPenampangHitung} mm²` : '',
     'B.4': fd.hasilUkurSigmat ? `${fd.hasilUkurSigmat} mm` : '',
     'B.6': fd.tinggiBangunan ? (String(fd.tinggiBangunan).includes('±') ? String(fd.tinggiBangunan) : `± ${fd.tinggiBangunan}${String(fd.tinggiBangunan).toLowerCase().includes('meter') ? '' : ' Meter'}`) : '',
     'B.7': fd.luasBangunan ? `${fd.luasBangunan}` : '',
@@ -474,10 +641,39 @@ export function IppReportWizard({
     const recText =
       isPass && badItems.length === 0
         ? `1. Lakukan pemeriksaan dan perawatan berkala pada sambungan test joint di box kontrol agar tetap bersih dan bebas korosi.\n2. Lakukan pemeriksaan dan pengujian ulang (riksa uji berkala) secara periodik setiap 1 (satu) tahun sekali sesuai ketentuan peraturan perundang-undangan K3 yang berlaku.`
-        : `1. Segera lakukan perbaikan pada komponen yang tidak memenuhi standar (${!isPass ? 'perbaikan sistem pembumian agar tahanan <= 5 Ω; ' : ''}${badItems.join(', ')}).\n2. Lakukan pengujian ulang setelah perbaikan selesai untuk memastikan pemenuhan batas aman Permenaker No. 02/1989.`;
+        : `1. Segera lakukan perbaikan pada komponen yang tidak memenuhi standar (${!isPass ? 'perbaikan sistem pembumian agar tahanan ≤ 5 Ω; ' : ''}${badItems.join(', ')}).\n2. Lakukan pengujian ulang setelah perbaikan selesai untuk memastikan pemenuhan batas aman Permenaker No. 02/1989.`;
 
     return { visualText, measText, concText, recText };
   };
+
+  const currentNarrativeDataSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        companyName: formData.companyName,
+        lokasiPemasangan: formData.lokasiPemasangan,
+        jenisPenyalurPetir: formData.jenisPenyalurPetir,
+        measuringTool: formData.measuringTool,
+        groundingPoints: groundingPoints.map((g) => [g.pointName, g.resistanceValue]),
+        badChecklist: Object.entries(checklistResults)
+          .filter(([, v]) => v === 'TIDAK_BAIK')
+          .map(([k]) => k)
+          .sort(),
+      }),
+    [
+      formData.companyName,
+      formData.lokasiPemasangan,
+      formData.jenisPenyalurPetir,
+      formData.measuringTool,
+      groundingPoints,
+      checklistResults,
+    ]
+  );
+
+  const isNarrativeStale = Boolean(
+    narrativeSyncedSnapshot &&
+      narrativeSyncedSnapshot !== currentNarrativeDataSnapshot &&
+      (visualSummary || measurementSummary || conclusion || recommendations)
+  );
 
   useEffect(() => {
     if (step === 3 && !visualSummary && !measurementSummary && !conclusion && !recommendations) {
@@ -486,15 +682,25 @@ export function IppReportWizard({
       setMeasurementSummary(def.measText);
       setConclusion(def.concText);
       setRecommendations(def.recText);
+      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step]);
 
   const handleFieldChange = (fieldId: string, value: any) => {
+    const formattedVal =
+      typeof value === 'string' &&
+      fieldId !== 'inspectionDate' &&
+      fieldId !== 'reportDate' &&
+      fieldId !== 'hasilUkurSigmat' &&
+      fieldId !== 'luasPenampangHitung'
+        ? formatTechnicalSymbolsLive(value)
+        : value;
+
     setFormData((prev) => {
-      const next = { ...prev, [fieldId]: value };
+      const next = { ...prev, [fieldId]: formattedVal };
       if (fieldId === 'hasilUkurSigmat') {
-        const trimmed = String(value ?? '').trim();
+        const trimmed = String(formattedVal ?? '').trim();
         const d = Number(trimmed);
         if (!trimmed) {
           next.luasPenampangHitung = '';
@@ -520,16 +726,68 @@ export function IppReportWizard({
     });
   };
 
+  const handleSetAllCategoriesGood = () => {
+    if (!config) return;
+    setChecklistResults((prev) => {
+      const next = { ...prev };
+      config.checklists.categories.forEach((cat) =>
+        cat.components.forEach((comp) =>
+          comp.items.forEach((item) => {
+            next[item.itemId] = 'BAIK';
+          })
+        )
+      );
+      return next;
+    });
+    showNotice('success', 'Seluruh item checklist disetel ke Baik (√).');
+  };
+
+  const checklistStats = useMemo(() => {
+    let baik = 0;
+    let tidakBaik = 0;
+    let na = 0;
+    config?.checklists.categories.forEach((cat) =>
+      cat.components.forEach((comp) =>
+        comp.items.forEach((it) => {
+          const r = checklistResults[it.itemId] || 'BAIK';
+          if (r === 'TIDAK_BAIK') tidakBaik++;
+          else if (r === 'NA') na++;
+          else baik++;
+        })
+      )
+    );
+    return { baik, tidakBaik, na, total: baik + tidakBaik + na };
+  }, [config, checklistResults]);
+
+  const sectionCompletion = useMemo(() => {
+    const isFilled = (k: string) => {
+      const v = String(formData[k] ?? '').trim();
+      return v !== '' && v !== '-';
+    };
+    return {
+      identitas: {
+        filled: ['jenisAlat', 'jenisPenyalurPetir', 'bentukPenerima', 'merkType', 'tahunPemasangan', 'radiusPerlindungan'].filter(isFilled).length,
+        total: 6,
+      },
+      dimensi: {
+        filled: ['tinggiTiangPenerima', 'tinggiBangunan', 'jumlahAirTerminal', 'diameterTiangPenerima', 'jumlahBoxKontrol', 'jumlahElektrodaPembumian', 'jumlahDownConductor', 'jenisDownConductor'].filter(isFilled).length,
+        total: 8,
+      },
+      konstruksi: {
+        filled: ['luasBangunan', 'jenisKonstruksi', 'atapBangunan', 'dindingBangunan', 'lantaiBangunan', 'lokasiPemasangan'].filter(isFilled).length,
+        total: 6,
+      },
+    };
+  }, [formData]);
+
   // --- HELPER AMBIL DATAURL FOTO ---
   const resolvePhotoDataUrl = async (p: DocPhotoItemState): Promise<string> =>
     resolveDocPhotoDataUrl(p, apiBase);
 
   // --- AI VISION OCR ALAT UKUR ---
-  const handleRunOcrOnPhoto = async (photo: DocPhotoItemState) => {
+  const runOcrFromDataUrl = async (rawUrl: string) => {
     setOcrLoading(true);
     try {
-      const rawUrl = await resolvePhotoDataUrl(photo);
-      if (!rawUrl) throw new Error('Foto tidak tersedia.');
       const compressed = await ImageCompressor.compress(rawUrl, 1024, 0.85);
       const res = await fetch(`${apiBase}/api/report?action=vision`, {
         method: 'POST',
@@ -540,15 +798,17 @@ export function IppReportWizard({
       if (!res.ok || !data.success) throw new Error(data.error || 'Gagal membaca foto alat ukur.');
 
       const { resistanceValue, toolBrand } = data.data || {};
+      const applied: string[] = [];
       if (resistanceValue !== undefined && resistanceValue !== null && String(resistanceValue).trim() !== '') {
         const valStr = String(resistanceValue).trim();
         const num = Number(valStr.replace(',', '.'));
+        applied.push(`Tahanan ${valStr} Ω`);
         setGroundingPoints((prev) => {
           if (prev.length === 1 && !prev[0].resistanceValue.trim()) {
             return [{
               ...prev[0],
               resistanceValue: valStr,
-              pointRemarks: !isNaN(num) ? (num <= 5.0 ? 'Memenuhi (<= 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : prev[0].pointRemarks,
+              pointRemarks: !isNaN(num) ? (num <= 5.0 ? 'Memenuhi (≤ 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : prev[0].pointRemarks,
             }];
           }
           return [
@@ -556,23 +816,72 @@ export function IppReportWizard({
             {
               pointName: `Titik ${prev.length + 1}`,
               resistanceValue: valStr,
-              pointRemarks: !isNaN(num) ? (num <= 5.0 ? 'Memenuhi (<= 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : '',
+              pointRemarks: !isNaN(num) ? (num <= 5.0 ? 'Memenuhi (≤ 5 Ω)' : 'Tidak Memenuhi (> 5 Ω)') : '',
             },
           ];
         });
       }
       if (toolBrand) {
         handleFieldChange('measuringTool', toolBrand);
+        applied.push(`Alat: ${toolBrand}`);
       }
       setShowOcrModal(false);
+      if (applied.length > 0) {
+        showNotice('success', `AI OCR berhasil mengisi: ${applied.join(' • ')}`);
+      } else {
+        showNotice('info', 'Angka layar Earth Tester tidak terbaca jelas dari foto.');
+      }
     } catch (err: any) {
-      alert(`AI Vision OCR gagal: ${err.message}`);
+      showNotice('error', `AI Vision OCR gagal: ${err.message}`);
     } finally {
       setOcrLoading(false);
     }
   };
 
-  // --- AI POLES NARASI (GEMINI PRO) ---
+  const handleRunOcrOnPhoto = async (photo: DocPhotoItemState) => {
+    setOcrLoading(true);
+    try {
+      const rawUrl = await resolvePhotoDataUrl(photo);
+      if (!rawUrl) throw new Error('Foto tidak tersedia.');
+      await runOcrFromDataUrl(rawUrl);
+    } catch (err: any) {
+      showNotice('error', `AI Vision OCR gagal: ${err.message}`);
+      setOcrLoading(false);
+    }
+  };
+
+  const handleOcrDirectFile = async (file: File) => {
+    setOcrLoading(true);
+    try {
+      const dataUrl = await compressFileToDataUrl(file, 1280, 0.85);
+      if (!dataUrl) throw new Error('Gagal membaca file foto alat ukur.');
+      // Ikut tambahkan ke galeri foto laporan agar siap dipakai di dokumentasi
+      setPhotos((prev) => {
+        const maxOrder = prev.reduce(
+          (max, item) => (!item.isJointPhoto && item.selectionOrder !== null && item.selectionOrder > max ? item.selectionOrder : max),
+          0
+        );
+        return normalizeSequentialOrders([
+          ...prev,
+          {
+            id: `ocr_${Date.now().toString(36)}`,
+            dataUrl,
+            fileName: file.name,
+            caption: 'Pengukuran Tahanan Pembumian (Earth Tester)',
+            selectionOrder: maxOrder + 1,
+            isJointPhoto: false,
+            isUploaded: true,
+          },
+        ]);
+      });
+      await runOcrFromDataUrl(dataUrl);
+    } catch (err: any) {
+      showNotice('error', `Gagal memproses foto OCR: ${err.message}`);
+      setOcrLoading(false);
+    }
+  };
+
+  // --- AI POLES NARASI (GEMINI) ---
   const handlePolishNarrativeWithAI = async () => {
     if (!config) return;
     setAiNarrativeLoading(true);
@@ -597,8 +906,8 @@ export function IppReportWizard({
 - Lokasi: ${formData.lokasiPemasangan}
 - Jenis Penyalur Petir: ${formData.jenisPenyalurPetir} (${formData.bentukPenerima})
 - Alat Ukur: ${formData.measuringTool}
-- Hasil Grounding: ${groundingListText || formData.tahananPembumian} (Status: ${groundingEval.pass ? 'MEMENUHI <= 5 Ohm' : 'TIDAK MEMENUHI > 5 Ohm'})
-- Luas Penampang Down Conductor: ${formData.luasPenampangHitung} mm2 (Sigmat: ${formData.hasilUkurSigmat || '-'} mm)
+- Hasil Grounding: ${groundingListText || formData.tahananPembumian} (Status: ${groundingEval.pass ? 'MEMENUHI ≤ 5 Ω' : 'TIDAK MEMENUHI > 5 Ω'})
+- Luas Penampang Down Conductor: ${formData.luasPenampangHitung} mm² (Sigmat: ${formData.hasilUkurSigmat || '-'} mm)
 - Temuan Checklist Tidak Baik: ${badItems.length > 0 ? badItems.join('\n') : 'Tidak ada (Semua Baik)'}
 - Draf Catatan Ahli saat ini:
   Visual: ${visualSummary}
@@ -623,30 +932,43 @@ export function IppReportWizard({
       });
       const data = await parseApiJson(res);
       if (!res.ok || !data.success) throw new Error(data.error || 'Gagal memoles narasi AI.');
-      const d = data.data;
+      const d = data.data || {};
       if (d.executiveSummary) setVisualSummary(d.executiveSummary);
       if (d.testResultsNarrative) setMeasurementSummary(d.testResultsNarrative);
       if (d.conclusion) setConclusion(d.conclusion);
       if (d.recommendations) setRecommendations(d.recommendations);
+      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+      showNotice('success', `Narasi berhasil dipoles AI (${data.modelUsed || 'Gemini'}).`);
     } catch (err: any) {
-      alert(`Gagal memoles narasi: ${err.message}`);
+      showNotice('error', `Gagal memoles narasi AI: ${err.message}`);
     } finally {
       setAiNarrativeLoading(false);
     }
   };
 
-  // --- AI AUTO-SORTIR & CAPTION FOTO (GEMINI FLASH) ---
+  // --- AI AUTO-SORTIR & CAPTION FOTO (RESILIENT PER FOTO) ---
   const handleAutoCategorizePhotos = async () => {
     if (photos.length === 0) return;
     setAiPhotoLoading(true);
     try {
       const sample = photos.slice(0, 9);
-      const compressedList = await Promise.all(
-        sample.map(async (p) => ({
-          id: p.id,
-          dataUrl: await ImageCompressor.compress(await resolvePhotoDataUrl(p), 640, 0.7),
-        }))
+      const settled = await Promise.all(
+        sample.map(async (p) => {
+          try {
+            const raw = await resolvePhotoDataUrl(p);
+            if (!raw) return null;
+            const compressed = await ImageCompressor.compress(raw, 640, 0.7);
+            return compressed ? { id: p.id, dataUrl: compressed } : null;
+          } catch {
+            return null;
+          }
+        })
       );
+      const compressedList = settled.filter((x): x is { id: string; dataUrl: string } => Boolean(x));
+      if (compressedList.length === 0) {
+        throw new Error('Tidak ada foto yang dapat dibaca untuk dikirim ke AI.');
+      }
+
       const res = await fetch(`${apiBase}/api/report?action=vision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -664,8 +986,9 @@ export function IppReportWizard({
       if (!res.ok || !data.success) throw new Error(data.error || 'Gagal menyusun foto otomatis.');
       const items: Array<{ id: string; caption: string; isJointPhoto?: boolean }> = data.data?.items || [];
       setPhotos((prev) => applyAiPhotoSuggestions(prev, items));
+      showNotice('success', `AI selesai menyusun & memberi caption pada ${items.length} foto.`);
     } catch (err: any) {
-      alert(`Gagal menyusun foto otomatis: ${err.message}`);
+      showNotice('error', `Gagal menyusun foto otomatis: ${err.message}`);
     } finally {
       setAiPhotoLoading(false);
     }
@@ -713,10 +1036,117 @@ export function IppReportWizard({
     }
   };
 
+  // --- SIMPAN DRAF LOKAL KAPAN SAJA ---
+  const handleSaveDraft = async () => {
+    setDraftSaving(true);
+    try {
+      const calcResult = FormulaEngine.calculate('IPP', formData);
+      const gridSelected = getOrderedDocPhotos(photos);
+      const savedGrid = gridSelected.map((p) => ({
+        sourceId: p.id,
+        fileName: p.fileName,
+        driveFileId: p.driveFileId,
+        caption: p.caption || '',
+        dataUrl: p.dataUrl || '',
+      }));
+      const jointItem = getJointDocPhoto(photos);
+      const nowIso = new Date().toISOString();
+      const cloudId =
+        initialReportData?.cloudId ||
+        `IPP_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`;
+
+      const draftPayload = {
+        cloudId,
+        inspectionId: selectedInspection?.id || '',
+        reportNumber: reportNumber.trim(),
+        inspectionTypeCode: 'IPP',
+        configVersion: '2.0.0',
+        status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
+        docxDriveFileId: initialReportData?.docxDriveFileId || '',
+        pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
+        driveFileId: initialReportData?.driveFileId || '',
+        createdAt: initialReportData?.createdAt || nowIso,
+        generalData: {
+          companyName: formData.companyName || '',
+          companyAddress: formData.companyAddress || '',
+          inspectionDate: formData.inspectionDate || '',
+          reportDate: formData.reportDate || '',
+          inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
+          inspectorName: selectedInspector?.name || '',
+          inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
+          inspectorRegNumber: selectedInspector?.regNumber || '',
+          inspectorCertNumber: selectedInspector?.regNumber || '',
+          skpAhliImage: selectedInspector?.skpImageDataUrl || '',
+          skpPerusahaanImage: companySkpImage || '',
+        },
+        technicalData: {
+          ...formData,
+          driveFolderId: selectedInspection?.driveFolderId || '',
+          groundingPoints: groundingPoints.map((g, idx) => ({
+            no: idx + 1,
+            pointName: g.pointName?.trim() || `Titik ${idx + 1}`,
+            resistanceValue: g.resistanceValue?.trim() || '-',
+            pointRemarks: g.pointRemarks?.trim() || '-',
+          })),
+        },
+        checklistData: {
+          configVersion: '2.0.0',
+          checklistSections: checklistBuilt.checklistSections,
+          continuityItems: checklistBuilt.continuityItems,
+          components: checklistBuilt.componentsForDb,
+          continuity: checklistBuilt.continuityItems,
+          overallResult: groundingEval.pass ? 'LAIK' : 'PERLU_PERBAIKAN',
+        },
+        formulaResults: calcResult,
+        aiNarrative: {
+          sections: {
+            visualSummary: visualSummary || '',
+            measurementSummary: measurementSummary || '',
+            conclusion: conclusion || '',
+            recommendations: recommendations || '',
+            executiveSummary: visualSummary || '',
+            findingsNarrative: visualSummary || '',
+            testResultsNarrative: measurementSummary || '',
+          },
+        },
+        photoDocumentation: {
+          photos: savedGrid,
+          jointPhoto: jointItem?.dataUrl || '',
+          ...buildPhotoSelectionMeta(photos),
+        },
+        bapAttachments: bapAttachments.map((att) => ({
+          image: att.dataUrl,
+          sourceFileName: att.sourceFileName,
+          pageNumber: att.pageNumber,
+        })),
+        extraAttachments: extraAttachments.map((att) => ({
+          image: att.dataUrl,
+          sourceFileName: att.sourceFileName,
+          pageNumber: att.pageNumber,
+        })),
+        updatedAt: nowIso,
+      };
+
+      if (savedReportId) {
+        await db.reports.put({ ...draftPayload, id: savedReportId });
+      } else {
+        const newId = await db.reports.add(draftPayload);
+        setSavedReportId(Number(newId));
+      }
+      const timeLabel = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+      setLastSavedAt(timeLabel);
+      showNotice('success', `Draf laporan tersimpan (${timeLabel}). Anda bisa melanjutkan kapan saja dari Dashboard.`);
+    } catch (err: any) {
+      showNotice('error', `Gagal menyimpan draf: ${err.message}`);
+    } finally {
+      setDraftSaving(false);
+    }
+  };
+
   // --- EXPORT WORD / PDF ---
   const handleExport = async (format: 'docx' | 'pdf') => {
     if (!reportNumber.trim()) {
-      alert('Mohon isi Nomor Laporan terlebih dahulu di Langkah 1 (ketik manual atau tekan Auto Nomor).');
+      showNotice('error', 'Mohon isi Nomor Laporan terlebih dahulu di Langkah 1 (ketik manual atau tekan Format Cepat / Auto Nomor).');
       setStep(1);
       return;
     }
@@ -780,12 +1210,14 @@ export function IppReportWizard({
 
       // Kompresi foto dokumentasi berurut (#1, #2, #3...) & foto bersama (resilient per foto)
       const gridSelected = getOrderedDocPhotos(photos);
-      const compressedGrid: Array<{ caption: string; dataUrl: string }> = [];
+      const compressedGrid: Array<{ sourceId: string; fileName?: string; caption: string; dataUrl: string }> = [];
       for (const p of gridSelected) {
         try {
           const rawUrl = await resolvePhotoDataUrl(p);
           if (rawUrl) {
             compressedGrid.push({
+              sourceId: p.id,
+              fileName: p.fileName,
               caption: p.caption || '',
               dataUrl: await ImageCompressor.compress(rawUrl, 900, 0.78),
             });
@@ -887,11 +1319,12 @@ export function IppReportWizard({
       };
 
       let localId: number;
-      if (reportId) {
-        await db.reports.put({ ...reportPayload, id: reportId });
-        localId = reportId;
+      if (savedReportId) {
+        await db.reports.put({ ...reportPayload, id: savedReportId });
+        localId = savedReportId;
       } else {
-        localId = await db.reports.add(reportPayload);
+        localId = Number(await db.reports.add(reportPayload));
+        setSavedReportId(localId);
       }
 
       const requestBody = { reportId: localId, reportData: reportPayload };
@@ -1073,82 +1506,135 @@ export function IppReportWizard({
     extraAttachments,
   ]);
 
+  const handleSafeClose = () => {
+    if (lastSavedAt || exportResult) {
+      onClose();
+      return;
+    }
+    if (confirm('Tutup wizard laporan IPP? Klik "Simpan Draf" dulu bila ingin menyimpan isian Anda.')) {
+      onClose();
+    }
+  };
+
+  const stepStatus = useMemo(() => {
+    const s1Done = Boolean(reportNumber.trim() && String(formData.companyName || '').trim() && String(formData.lokasiPemasangan || '').trim());
+    const s2Done = groundingEval.hasValue;
+    const s3Done = Boolean((visualSummary || measurementSummary) && (getOrderedDocPhotos(photos).length > 0 || photos.length === 0));
+    return { 1: s1Done, 2: s2Done, 3: s3Done, 4: Boolean(exportResult) };
+  }, [reportNumber, formData.companyName, formData.lokasiPemasangan, groundingEval.hasValue, visualSummary, measurementSummary, photos, exportResult]);
+
   const stickyHeaderNode = (
     <div>
-      <div className="flex items-center justify-between gap-2 mb-2.5">
+      <div className="flex items-center justify-between gap-2 mb-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-extrabold">
+          <div className="flex items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-extrabold shrink-0">
               IPP
             </span>
+            {selectedInspection?.isInstant && (
+              <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[9.5px] font-extrabold shrink-0">
+                ⚡ Instan
+              </span>
+            )}
             <h2 className="text-sm font-extrabold text-gray-900 truncate">
               {formData.companyName || 'Laporan Penyalur Petir'}
             </h2>
           </div>
-          {onChangeSource && (
-            <button
-              type="button"
-              onClick={() => {
-                if (confirm('Ganti sesi inspeksi? Isian yang belum diekspor pada form ini akan di-reset.')) {
-                  onChangeSource();
-                }
-              }}
-              className="text-[11px] font-semibold text-emerald-600 hover:underline"
-            >
-              ↻ Ganti Sesi Inspeksi
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 mt-0.5">
+            {onChangeSource && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirm('Ganti sumber inspeksi? Simpan draf dulu bila perlu.')) {
+                    onChangeSource();
+                  }
+                }}
+                className="text-[11px] font-semibold text-emerald-600 hover:underline"
+              >
+                ↻ Ganti Sumber
+              </button>
+            )}
+            {lastSavedAt && (
+              <span className="text-[10px] font-bold text-emerald-700">✓ Draf {lastSavedAt}</span>
+            )}
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (confirm('Tutup wizard laporan IPP? Perubahan yang belum disimpan akan hilang.')) {
-              onClose();
-            }
-          }}
-          className="px-3 py-1.5 rounded-lg bg-gray-100 text-gray-600 text-xs font-bold hover:bg-gray-200"
-        >
-          Tutup
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleSaveDraft}
+            disabled={draftSaving}
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
+          >
+            {draftSaving ? '⏳' : '💾'} Draf
+          </button>
+          <button
+            type="button"
+            onClick={handleSafeClose}
+            className="hidden sm:inline-flex px-3 py-1.5 rounded-lg bg-gray-100 text-gray-600 text-xs font-bold hover:bg-gray-200"
+          >
+            Tutup
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-4 gap-1.5">
         {[
-          { id: 1, label: '1. Data Umum' },
-          { id: 2, label: '2. Ukur & Cek' },
-          { id: 3, label: '3. Narasi & Foto' },
-          { id: 4, label: '4. Ekspor' },
-        ].map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => setStep(s.id as 1 | 2 | 3 | 4)}
-            className={`py-1.5 px-1 rounded-lg text-[11px] font-bold transition-all truncate ${
-              step === s.id
-                ? 'bg-emerald-600 text-white shadow-sm'
-                : step > s.id
-                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                : 'bg-gray-100 text-gray-500'
-            }`}
-          >
-            {s.label}
-          </button>
-        ))}
+          { id: 1 as const, label: '1. Data Umum' },
+          { id: 2 as const, label: '2. Ukur & Cek' },
+          { id: 3 as const, label: '3. Narasi & Foto' },
+          { id: 4 as const, label: '4. Ekspor' },
+        ].map((s) => {
+          const isDone = stepStatus[s.id];
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setStep(s.id)}
+              className={`py-1.5 px-1.5 rounded-lg text-[11px] font-bold transition-all truncate flex items-center justify-center gap-1 ${
+                step === s.id
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : isDone
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-gray-100 text-gray-500'
+              }`}
+            >
+              {isDone && step !== s.id && <span className="text-[9px]">✓</span>}
+              <span className="truncate">{s.label}</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
 
   const bottomNavNode = (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex items-center justify-between gap-2">
+      {step === 1 ? (
+        <button
+          type="button"
+          onClick={handleSafeClose}
+          className="px-3.5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold"
+        >
+          ✕ Tutup
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s))}
+          className="px-3.5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold"
+        >
+          ← Sebelumnya
+        </button>
+      )}
       <button
         type="button"
-        disabled={step === 1}
-        onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s))}
-        className="px-4 py-2.5 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold disabled:opacity-40"
+        onClick={handleSaveDraft}
+        disabled={draftSaving}
+        className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-50 disabled:opacity-50"
       >
-        ← Sebelumnya
+        {draftSaving ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
       </button>
-      <span className="text-[11px] font-bold text-gray-400">Langkah {step} / 4</span>
       {step < 4 ? (
         <button
           type="button"
@@ -1177,9 +1663,55 @@ export function IppReportWizard({
         stickyHeader={stickyHeaderNode}
         bottomNav={bottomNavNode}
       >
+        {uiNotice && (
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+              uiNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : uiNotice.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-blue-50 border-blue-200 text-blue-800'
+            }`}
+          >
+            <span>
+              {uiNotice.type === 'success' ? '✅ ' : uiNotice.type === 'error' ? '⚠️ ' : 'ℹ️ '}
+              {uiNotice.text}
+            </span>
+            <button type="button" onClick={() => setUiNotice(null)} className="text-xs opacity-60 hover:opacity-100 px-1">
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* ================= STEP 1 ================= */}
         {step === 1 && (
           <div className="space-y-4">
+            {/* Bar Auto-Fill Preset & Toolbar Simbol */}
+            <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-extrabold text-emerald-900">
+                  ⚡ Auto-Fill Cepat Profil IPP:
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleApplyIppPreset('elektrostatis')}
+                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 text-[10.5px] font-bold transition-all"
+                  >
+                    🏢 Gedung Elektrostatis
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyIppPreset('konvensional')}
+                    className="px-2.5 py-1 rounded-lg bg-white hover:bg-amber-50 border border-amber-300 text-amber-800 text-[10.5px] font-bold transition-all"
+                  >
+                    🏭 Pabrik Konvensional
+                  </button>
+                </div>
+              </div>
+              <TechnicalSymbolBar compact />
+            </div>
+
             {/* Nomor Laporan & Tanggal */}
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <h3 className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
@@ -1190,14 +1722,24 @@ export function IppReportWizard({
                 <label className="block text-[11px] font-bold text-gray-600 mb-1">
                   Nomor Laporan Resmi *
                 </label>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   <input
                     type="text"
                     value={reportNumber}
                     onChange={(e) => setReportNumber(e.target.value)}
                     placeholder="Contoh: 116 / ARP / IPP / XI / 2026"
-                    className="flex-1 px-3 py-2.5 text-xs font-mono bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:border-emerald-500"
+                    className={`flex-1 min-w-[180px] px-3 py-2.5 text-xs font-mono bg-gray-50 border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                      !reportNumber.trim() ? 'border-amber-300' : 'border-gray-200'
+                    }`}
                   />
+                  <button
+                    type="button"
+                    onClick={handleLocalFormatNumber}
+                    title="Susun nomor laporan otomatis dari arsip lokal"
+                    className="px-2.5 py-2 rounded-xl bg-gray-100 border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-200 shrink-0"
+                  >
+                    ⚡ Format
+                  </button>
                   <button
                     type="button"
                     onClick={handleAutoNumber}
@@ -1237,14 +1779,47 @@ export function IppReportWizard({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">Nama Perusahaan *</label>
+                <div className="relative">
+                  <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                    Nama Perusahaan * <span className="text-[10px] font-normal text-emerald-600">(Auto-Fill PT &amp; Alamat)</span>
+                  </label>
                   <input
                     type="text"
                     value={formData.companyName}
-                    onChange={(e) => handleFieldChange('companyName', e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                    onFocus={() => setShowClientSuggest(true)}
+                    onBlur={() => setTimeout(() => setShowClientSuggest(false), 180)}
+                    onChange={(e) => {
+                      handleFieldChange('companyName', e.target.value);
+                      setShowClientSuggest(true);
+                    }}
+                    placeholder="Ketik nama PT untuk saran auto-fill..."
+                    className={`w-full px-3 py-2 text-xs bg-gray-50 border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                      !String(formData.companyName || '').trim() ? 'border-amber-300' : 'border-gray-200'
+                    }`}
                   />
+                  {showClientSuggest && filteredClientSuggestions.length > 0 && (
+                    <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-gray-200 rounded-xl shadow-lg max-h-48 overflow-y-auto divide-y divide-gray-100">
+                      {filteredClientSuggestions.map((c) => (
+                        <button
+                          key={c.name}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => handleSelectClientAutoFill(c)}
+                          className="w-full px-3 py-2 text-left hover:bg-emerald-50 transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-gray-900 truncate">{c.name}</span>
+                            {c.lastIppReport && (
+                              <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 shrink-0">
+                                Ada IPP
+                              </span>
+                            )}
+                          </div>
+                          {c.address && <p className="text-[10px] text-gray-500 truncate mt-0.5">{c.address}</p>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold text-gray-600 mb-1">Alamat Perusahaan</label>
@@ -1252,10 +1827,32 @@ export function IppReportWizard({
                     type="text"
                     value={formData.companyAddress}
                     onChange={(e) => handleFieldChange('companyAddress', e.target.value)}
+                    placeholder="Jl. ..."
                     className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
                   />
                 </div>
               </div>
+
+              {/* Banner Auto-Fill 1-Klik dari Laporan IPP Terakhir PT Ini */}
+              {matchedPrevIpp && (
+                <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="text-[11px] font-extrabold text-blue-900">
+                      ✨ Ditemukan riwayat laporan IPP sebelumnya untuk perusahaan ini
+                    </p>
+                    <p className="text-[10px] text-blue-700 truncate">
+                      No: {matchedPrevIpp.reportNumber || '-'} • Lokasi: {matchedPrevIpp.technicalData?.lokasiPemasangan || '-'}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleApplyPreviousIppData(matchedPrevIpp)}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0"
+                  >
+                    ⚡ Salin Data Teknis &amp; Konstruksi
+                  </button>
+                </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between mb-1">
@@ -1271,7 +1868,10 @@ export function IppReportWizard({
                 </div>
                 <select
                   value={selectedInspectorId}
-                  onChange={(e) => setSelectedInspectorId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedInspectorId(e.target.value);
+                    saveLastInspectorId(e.target.value);
+                  }}
                   className="w-full px-3 py-2.5 text-xs bg-gray-50 border border-gray-200 rounded-xl font-semibold"
                 >
                   {inspectors.length === 0 ? (
@@ -1295,19 +1895,49 @@ export function IppReportWizard({
               </div>
             </div>
 
-            {/* Accordion 1: Identitas Penyalur Petir */}
+            {/* Kontrol Buka/Lipat Semua Bagian Data Umum */}
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-extrabold text-gray-600 uppercase tracking-wider">
+                20 Data Umum &amp; Spesifikasi IPP
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const allOpen = openSections.identitas && openSections.dimensi && openSections.konstruksi;
+                  setOpenSections({ identitas: !allOpen, dimensi: !allOpen, konstruksi: !allOpen });
+                }}
+                className="text-[11px] font-bold text-emerald-700 hover:underline"
+              >
+                {openSections.identitas && openSections.dimensi && openSections.konstruksi
+                  ? '▲ Lipat Semua'
+                  : '▼ Buka Semua Bagian'}
+              </button>
+            </div>
+
+            {/* Section 1: Identitas Penyalur Petir */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'identitas' ? 'dimensi' : 'identitas')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, identitas: !s.identitas }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  1. Identitas Penyalur Petir (6 Kolom)
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'identitas' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    1. Identitas Penyalur Petir
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sectionCompletion.identitas.filled >= 4
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {sectionCompletion.identitas.filled}/{sectionCompletion.identitas.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.identitas ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'identitas' && (
+              {openSections.identitas && (
                 <div className="p-4 space-y-3">
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">Jenis Alat</label>
@@ -1325,7 +1955,14 @@ export function IppReportWizard({
                         <button
                           key={opt}
                           type="button"
-                          onClick={() => handleFieldChange('jenisPenyalurPetir', opt)}
+                          onClick={() => {
+                            handleFieldChange('jenisPenyalurPetir', opt);
+                            if (opt === 'Konvensional' && formData.bentukPenerima === 'Bulat Runcing') {
+                              handleFieldChange('bentukPenerima', 'Runcing');
+                            } else if (opt === 'Elektrostatis' && formData.bentukPenerima === 'Runcing') {
+                              handleFieldChange('bentukPenerima', 'Bulat Runcing');
+                            }
+                          }}
                           className={`flex-1 py-2 rounded-xl text-xs font-bold border ${
                             formData.jenisPenyalurPetir === opt
                               ? 'bg-emerald-600 text-white border-emerald-600'
@@ -1340,7 +1977,7 @@ export function IppReportWizard({
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">Bentuk Penerima</label>
                     <div className="flex flex-wrap gap-1.5 mb-1.5">
-                      {['Bulat Runcing', 'Runcing', 'Multi-point'].map((chip) => (
+                      {['Bulat Runcing', 'Runcing', 'Multi-point', 'Splitzen Tembaga'].map((chip) => (
                         <button
                           key={chip}
                           type="button"
@@ -1365,6 +2002,18 @@ export function IppReportWizard({
                   <div className="grid grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">Merk / Type</label>
+                      <div className="flex flex-wrap gap-1 mb-1">
+                        {['Kurn R-85', 'Thomas', 'Viking', 'Prevectron'].map((chip) => (
+                          <button
+                            key={chip}
+                            type="button"
+                            onClick={() => handleFieldChange('merkType', chip)}
+                            className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                          >
+                            {chip}
+                          </button>
+                        ))}
+                      </div>
                       <input
                         type="text"
                         value={formData.merkType}
@@ -1384,6 +2033,22 @@ export function IppReportWizard({
                   </div>
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">Radius Perlindungan</label>
+                    <div className="flex flex-wrap gap-1.5 mb-1.5">
+                      {['70 Meter', '85 Meter', '120 Meter', '150 Meter'].map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => handleFieldChange('radiusPerlindungan', chip)}
+                          className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                            formData.radiusPerlindungan === chip
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                              : 'bg-gray-50 text-gray-600 border-gray-200'
+                          }`}
+                        >
+                          {chip}
+                        </button>
+                      ))}
+                    </div>
                     <input
                       type="text"
                       value={formData.radiusPerlindungan}
@@ -1396,40 +2061,97 @@ export function IppReportWizard({
               )}
             </div>
 
-            {/* Accordion 2: Dimensi & Penghantar + Kalkulator Sigmat */}
+            {/* Section 2: Dimensi & Penghantar + Kalkulator Sigmat */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'dimensi' ? 'konstruksi' : 'dimensi')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, dimensi: !s.dimensi }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  2. Dimensi, Penghantar & Kalkulator Sigmat
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'dimensi' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    2. Dimensi, Penghantar &amp; Kalkulator Sigmat
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sectionCompletion.dimensi.filled === sectionCompletion.dimensi.total
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {sectionCompletion.dimensi.filled}/{sectionCompletion.dimensi.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.dimensi ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'dimensi' && (
+              {openSections.dimensi && (
                 <div className="p-4 space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-[11px] font-bold text-gray-600 mb-1">Tinggi Tiang Penerima</label>
-                      <input
-                        type="text"
-                        value={formData.tinggiTiangPenerima}
-                        onChange={(e) => handleFieldChange('tinggiTiangPenerima', e.target.value)}
-                        placeholder="± 5 meter"
-                        className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
-                      />
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-gray-600">Tinggi Tiang Penerima</label>
+                        <div className="flex gap-1">
+                          {['± 3 meter', '± 5 meter', '± 6 meter'].map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              onClick={() => handleFieldChange('tinggiTiangPenerima', p)}
+                              className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                            >
+                              {p}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          title="Toggle simbol ± (plus-minus vertikal)"
+                          onClick={() =>
+                            handleFieldChange('tinggiTiangPenerima', togglePlusMinusPrefix(formData.tinggiTiangPenerima))
+                          }
+                          className={`px-2.5 py-2 rounded-xl border text-xs font-black shrink-0 ${
+                            String(formData.tinggiTiangPenerima || '').startsWith('±')
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-emerald-50'
+                          }`}
+                        >
+                          ±
+                        </button>
+                        <input
+                          type="text"
+                          value={formData.tinggiTiangPenerima}
+                          onChange={(e) => handleFieldChange('tinggiTiangPenerima', e.target.value)}
+                          placeholder="± 5 meter"
+                          className="flex-1 min-w-0 px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                        />
+                      </div>
                     </div>
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">Tinggi Bangunan</label>
-                      <input
-                        type="text"
-                        value={formData.tinggiBangunan}
-                        onChange={(e) => handleFieldChange('tinggiBangunan', e.target.value)}
-                        placeholder="± 77 Meter"
-                        className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
-                      />
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          title="Toggle simbol ± (plus-minus vertikal)"
+                          onClick={() =>
+                            handleFieldChange('tinggiBangunan', togglePlusMinusPrefix(formData.tinggiBangunan))
+                          }
+                          className={`px-2.5 py-2 rounded-xl border text-xs font-black shrink-0 ${
+                            String(formData.tinggiBangunan || '').startsWith('±')
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-gray-100 text-gray-700 border-gray-200 hover:bg-emerald-50'
+                          }`}
+                        >
+                          ±
+                        </button>
+                        <input
+                          type="text"
+                          value={formData.tinggiBangunan}
+                          onChange={(e) => handleFieldChange('tinggiBangunan', e.target.value)}
+                          placeholder="± 25 Meter"
+                          className="flex-1 min-w-0 px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                        />
+                      </div>
                     </div>
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">Jumlah Air Terminal</label>
@@ -1441,7 +2163,21 @@ export function IppReportWizard({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-gray-600 mb-1">Diameter Tiang Penerima</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-gray-600">Diameter Tiang Penerima</label>
+                        <div className="flex gap-1">
+                          {['1.5 Inch', '2 Inch', '2.5 Inch'].map((d) => (
+                            <button
+                              key={d}
+                              type="button"
+                              onClick={() => handleFieldChange('diameterTiangPenerima', d)}
+                              className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                            >
+                              {d}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       <input
                         type="text"
                         value={formData.diameterTiangPenerima}
@@ -1477,21 +2213,63 @@ export function IppReportWizard({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-gray-600 mb-1">Jenis Penghantar Penurunan</label>
-                      <input
-                        type="text"
-                        value={formData.jenisDownConductor}
-                        onChange={(e) => handleFieldChange('jenisDownConductor', e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
-                      />
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-gray-600">Jenis Penghantar Penurunan</label>
+                        <div className="flex gap-1">
+                          {['BC 50 mm²', 'BC 70 mm²', 'NYMHY 50 mm²'].map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              onClick={() => handleFieldChange('jenisDownConductor', c)}
+                              className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                            >
+                              {c}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={formData.jenisDownConductor}
+                          onChange={(e) => handleFieldChange('jenisDownConductor', e.target.value)}
+                          placeholder="BC 50 mm²"
+                          className="flex-1 min-w-0 px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                        />
+                        <button
+                          type="button"
+                          title="Tambahkan satuan mm²"
+                          onClick={() =>
+                            handleFieldChange('jenisDownConductor', appendUnitIfMissing(formData.jenisDownConductor, 'mm²'))
+                          }
+                          className="px-2.5 py-2 rounded-xl bg-gray-100 hover:bg-emerald-100 border border-gray-200 text-[11px] font-bold text-gray-700 shrink-0"
+                        >
+                          mm²
+                        </button>
+                      </div>
                     </div>
                   </div>
 
                   {/* Kalkulator Sigmat */}
                   <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 space-y-2">
-                    <p className="text-[11px] font-extrabold text-emerald-900">
-                      Kalkulator Sigmat (A = ¼ × 3.14 × d²)
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-extrabold text-emerald-900">
+                        Kalkulator Sigmat (A = ¼ × 3.14 × d²)
+                      </p>
+                      {Number(formData.luasPenampangHitung || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const val = `BC ${formData.luasPenampangHitung} mm²`;
+                            handleFieldChange('jenisDownConductor', val);
+                            showNotice('info', `Jenis penghantar disinkronkan ke "${val}".`);
+                          }}
+                          className="text-[10px] font-bold text-emerald-800 bg-white border border-emerald-300 px-2 py-0.5 rounded-lg hover:bg-emerald-100"
+                        >
+                          ↗ Terapkan ke Jenis Penghantar
+                        </button>
+                      )}
+                    </div>
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[10px] font-bold text-emerald-800 mb-1">
@@ -1528,29 +2306,62 @@ export function IppReportWizard({
               )}
             </div>
 
-            {/* Accordion 3: Konstruksi & Lokasi Bangunan */}
+            {/* Section 3: Konstruksi & Lokasi Bangunan */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'konstruksi' ? 'identitas' : 'konstruksi')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, konstruksi: !s.konstruksi }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  3. Konstruksi & Lokasi Bangunan (6 Kolom)
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'konstruksi' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    3. Konstruksi &amp; Lokasi Bangunan
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sectionCompletion.konstruksi.filled >= 5
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {sectionCompletion.konstruksi.filled}/{sectionCompletion.konstruksi.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.konstruksi ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'konstruksi' && (
+              {openSections.konstruksi && (
                 <div className="p-4 space-y-3">
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">Luas Bangunan</label>
-                    <input
-                      type="text"
-                      value={formData.luasBangunan}
-                      onChange={(e) => handleFieldChange('luasBangunan', e.target.value)}
-                      placeholder="- atau 2500 m²"
-                      className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
-                    />
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        title="Toggle simbol ±"
+                        onClick={() =>
+                          handleFieldChange('luasBangunan', togglePlusMinusPrefix(formData.luasBangunan === '-' ? '' : formData.luasBangunan))
+                        }
+                        className="px-2.5 py-2 rounded-xl bg-gray-100 hover:bg-emerald-100 border border-gray-200 text-xs font-black text-gray-700 shrink-0"
+                      >
+                        ±
+                      </button>
+                      <input
+                        type="text"
+                        value={formData.luasBangunan}
+                        onChange={(e) => handleFieldChange('luasBangunan', e.target.value)}
+                        placeholder="- atau ± 2500 m²"
+                        className="flex-1 min-w-0 px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                      />
+                      <button
+                        type="button"
+                        title="Tambahkan satuan m²"
+                        onClick={() =>
+                          handleFieldChange('luasBangunan', appendUnitIfMissing(formData.luasBangunan === '-' ? '' : formData.luasBangunan, 'm²'))
+                        }
+                        className="px-2.5 py-2 rounded-xl bg-gray-100 hover:bg-emerald-100 border border-gray-200 text-[11px] font-bold text-gray-700 shrink-0"
+                      >
+                        m²
+                      </button>
+                    </div>
                   </div>
 
                   {[
@@ -1593,7 +2404,9 @@ export function IppReportWizard({
                       value={formData.lokasiPemasangan}
                       onChange={(e) => handleFieldChange('lokasiPemasangan', e.target.value)}
                       placeholder="Rooftop Apartemen Tower A"
-                      className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                      className={`w-full px-3 py-2 text-xs bg-gray-50 border rounded-xl ${
+                        !String(formData.lokasiPemasangan || '').trim() ? 'border-amber-300' : 'border-gray-200'
+                      }`}
                     />
                   </div>
                 </div>
@@ -1605,6 +2418,8 @@ export function IppReportWizard({
         {/* ================= STEP 2 ================= */}
         {step === 2 && (
           <div className="space-y-4">
+            <TechnicalSymbolBar compact />
+
             {/* Pengukuran Tahanan Pembumian */}
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -1623,14 +2438,28 @@ export function IppReportWizard({
                   {!groundingEval.hasValue
                     ? 'BELUM DIISI'
                     : groundingEval.pass
-                    ? `MEMENUHI (${groundingEval.maxVal} Ω <= 5 Ω)`
+                    ? `MEMENUHI (${groundingEval.maxVal} Ω ≤ 5 Ω)`
                     : `TIDAK MEMENUHI (${groundingEval.maxVal} Ω > 5 Ω)`}
                 </span>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-end gap-2">
                 <div className="flex-1 min-w-[200px]">
-                  <label className="block text-[11px] font-bold text-gray-600 mb-1">Alat Ukur</label>
+                  <div className="flex items-center justify-between mb-1">
+                    <label className="text-[11px] font-bold text-gray-600">Alat Ukur</label>
+                    <div className="flex gap-1">
+                      {['Earth Tester Merk Kyoritsu 4105A', 'Fluke 1625', 'Hioki FT6031'].map((tool) => (
+                        <button
+                          key={tool}
+                          type="button"
+                          onClick={() => handleFieldChange('measuringTool', tool)}
+                          className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                        >
+                          {tool.includes('Kyoritsu') ? 'Kyoritsu 4105A' : tool}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <input
                     type="text"
                     value={formData.measuringTool}
@@ -1638,15 +2467,13 @@ export function IppReportWizard({
                     className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
                   />
                 </div>
-                {photos.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowOcrModal(true)}
-                    className="mt-5 px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold hover:bg-indigo-100"
-                  >
-                    📷 Baca dari Foto Alat Ukur
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowOcrModal(true)}
+                  className="px-3 py-2 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-bold hover:bg-indigo-100 shrink-0"
+                >
+                  📷 Baca Foto Alat Ukur (AI OCR)
+                </button>
               </div>
 
               <div className="space-y-2">
@@ -1679,7 +2506,7 @@ export function IppReportWizard({
                                     resistanceValue: val,
                                     pointRemarks: !isNaN(num) && val.trim() !== ''
                                       ? num <= 5.0
-                                        ? 'Memenuhi (<= 5 Ω)'
+                                        ? 'Memenuhi (≤ 5 Ω)'
                                         : 'Tidak Memenuhi (> 5 Ω)'
                                       : p.pointRemarks,
                                   }
@@ -1696,7 +2523,7 @@ export function IppReportWizard({
                         type="text"
                         value={pt.pointRemarks}
                         onChange={(e) => {
-                          const val = e.target.value;
+                          const val = formatTechnicalSymbolsLive(e.target.value);
                           setGroundingPoints((prev) => prev.map((p, i) => (i === idx ? { ...p, pointRemarks: val } : p)));
                         }}
                         placeholder="Keterangan"
@@ -1719,99 +2546,201 @@ export function IppReportWizard({
                   </div>
                 ))}
 
-                <button
-                  type="button"
-                  onClick={() =>
-                    setGroundingPoints((prev) => [
-                      ...prev,
-                      { pointName: `Titik ${prev.length + 1}`, resistanceValue: '', pointRemarks: 'Memenuhi (<= 5 Ω)' },
-                    ])
-                  }
-                  className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold"
-                >
-                  + Tambah Titik Pengukuran
-                </button>
-              </div>
-            </div>
-
-            {/* Checklist A-E & Kontinuitas */}
-            <div className="flex items-center justify-between px-1">
-              <p className="text-xs font-extrabold text-gray-700 uppercase">Checklist Pemeriksaan Fisik</p>
-              <button
-                type="button"
-                onClick={() => applyAutoMirror(true)}
-                className="text-[11px] font-bold text-emerald-600 hover:underline"
-              >
-                ↻ Sinkron Keterangan dari Data Umum
-              </button>
-            </div>
-
-            {config?.checklists.categories.map((cat) => (
-              <div key={cat.categoryId} className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
-                <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold text-gray-800">{cat.categoryName}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
                   <button
                     type="button"
-                    onClick={() => handleSetCategoryAllGood(cat.categoryId)}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[10px] font-extrabold hover:bg-emerald-200 shrink-0"
+                    onClick={() =>
+                      setGroundingPoints((prev) => [
+                        ...prev,
+                        { pointName: `Titik ${prev.length + 1}`, resistanceValue: '', pointRemarks: 'Memenuhi (≤ 5 Ω)' },
+                      ])
+                    }
+                    className="px-3 py-1.5 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 text-xs font-bold hover:bg-emerald-100"
                   >
-                    ✓ Set Semua Baik
+                    + Tambah Titik Pengukuran
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const cnt = groundingPoints.length;
+                      handleFieldChange('jumlahElektrodaPembumian', `${cnt} buah`);
+                      handleFieldChange('jumlahBoxKontrol', `${cnt} unit`);
+                      showNotice('info', `Jumlah Elektroda (${cnt} buah) & Box Kontrol (${cnt} unit) disinkronkan.`);
+                    }}
+                    className="text-[11px] font-bold text-gray-600 hover:text-emerald-700 underline"
+                  >
+                    ↗ Sinkron {groundingPoints.length} Titik ke Jumlah Elektroda/Box
                   </button>
                 </div>
-                <div className="divide-y divide-gray-100">
-                  {cat.components.flatMap((comp) =>
-                    comp.items.map((item) => {
-                      const val = checklistResults[item.itemId] || 'BAIK';
-                      return (
-                        <div key={item.itemId} className="p-3 space-y-2">
-                          <div className="flex items-start justify-between gap-2">
-                            <p className="text-xs font-semibold text-gray-800">
-                              <span className="text-gray-400 font-mono mr-1.5">{item.itemId}</span>
-                              {item.description}
-                            </p>
-                            <div className="flex gap-1 shrink-0">
-                              {[
-                                { k: 'BAIK', label: '√ Baik', cls: 'bg-emerald-600 text-white' },
-                                { k: 'TIDAK_BAIK', label: '✕ Tidak', cls: 'bg-red-600 text-white' },
-                                { k: 'NA', label: '- N/A', cls: 'bg-gray-600 text-white' },
-                              ].map((btn) => (
-                                <button
-                                  key={btn.k}
-                                  type="button"
-                                  onClick={() => setChecklistResults((prev) => ({ ...prev, [item.itemId]: btn.k as any }))}
-                                  className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
-                                    val === btn.k ? `${btn.cls} border-transparent` : 'bg-white text-gray-600 border-gray-200'
-                                  }`}
-                                >
-                                  {btn.label}
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-                          <input
-                            type="text"
-                            value={checklistRemarks[item.itemId] || ''}
-                            onChange={(e) => {
-                              const v = e.target.value;
-                              setEditedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
-                              setChecklistRemarks((prev) => ({ ...prev, [item.itemId]: v }));
-                            }}
-                            placeholder="Keterangan (opsional)..."
-                            className="w-full px-2.5 py-1.5 text-[11px] bg-gray-50 border border-gray-200 rounded-lg"
-                          />
-                        </div>
-                      );
-                    })
-                  )}
+              </div>
+            </div>
+
+            {/* Ringkasan & Filter Checklist A-E & Kontinuitas */}
+            <div className="bg-white rounded-2xl border border-gray-200 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-xs font-extrabold text-gray-800 uppercase">Checklist Fisik</span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 text-[10px] font-bold">
+                    ✓ Baik: {checklistStats.baik}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                      checklistStats.tidakBaik > 0
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-gray-50 text-gray-500 border-gray-200'
+                    }`}
+                  >
+                    ✕ Temuan: {checklistStats.tidakBaik}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setChecklistOnlyFaults((v) => !v)}
+                    className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border ${
+                      checklistOnlyFaults
+                        ? 'bg-red-600 text-white border-red-600'
+                        : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                    }`}
+                  >
+                    {checklistOnlyFaults ? '✕ Hanya Temuan' : 'Filter Temuan'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleSetAllCategoriesGood}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[10.5px] font-extrabold hover:bg-emerald-200"
+                  >
+                    ✓ Semua Kategori Baik
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      applyAutoMirror(true);
+                      showNotice('info', 'Keterangan checklist disinkronkan dari Data Umum.');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-gray-100 text-gray-700 text-[10.5px] font-bold hover:bg-gray-200"
+                  >
+                    ↻ Sinkron Data Umum
+                  </button>
                 </div>
               </div>
-            ))}
+            </div>
+
+            {config?.checklists.categories.map((cat) => {
+              const allItems = cat.components.flatMap((comp) => comp.items);
+              const visibleItems = checklistOnlyFaults
+                ? allItems.filter((it) => checklistResults[it.itemId] === 'TIDAK_BAIK')
+                : allItems;
+              if (checklistOnlyFaults && visibleItems.length === 0) return null;
+              const faultCount = allItems.filter((it) => checklistResults[it.itemId] === 'TIDAK_BAIK').length;
+              const isCollapsed = Boolean(collapsedCats[cat.categoryId]);
+
+              return (
+                <div key={cat.categoryId} className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+                  <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedCats((prev) => ({ ...prev, [cat.categoryId]: !prev[cat.categoryId] }))
+                      }
+                      className="flex items-center gap-2 text-left min-w-0 flex-1"
+                    >
+                      <span className="text-[10px] text-gray-400">{isCollapsed ? '▶' : '▼'}</span>
+                      <span className="text-xs font-extrabold text-gray-800 truncate">{cat.categoryName}</span>
+                      {faultCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 text-[9.5px] font-extrabold shrink-0">
+                          {faultCount} temuan
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetCategoryAllGood(cat.categoryId)}
+                      className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[10px] font-extrabold hover:bg-emerald-200 shrink-0"
+                    >
+                      ✓ Set Semua Baik
+                    </button>
+                  </div>
+                  {!isCollapsed && (
+                    <div className="divide-y divide-gray-100">
+                      {visibleItems.map((item) => {
+                        const val = checklistResults[item.itemId] || 'BAIK';
+                        return (
+                          <div key={item.itemId} className="p-3 space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                              <p className="text-xs font-semibold text-gray-800">
+                                <span className="text-gray-400 font-mono mr-1.5">{item.itemId}</span>
+                                {item.description}
+                              </p>
+                              <div className="flex gap-1 shrink-0">
+                                {[
+                                  { k: 'BAIK', label: '√ Baik', cls: 'bg-emerald-600 text-white' },
+                                  { k: 'TIDAK_BAIK', label: '✕ Tidak', cls: 'bg-red-600 text-white' },
+                                  { k: 'NA', label: '- N/A', cls: 'bg-gray-600 text-white' },
+                                ].map((btn) => (
+                                  <button
+                                    key={btn.k}
+                                    type="button"
+                                    onClick={() => setChecklistResults((prev) => ({ ...prev, [item.itemId]: btn.k as any }))}
+                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                      val === btn.k ? `${btn.cls} border-transparent` : 'bg-white text-gray-600 border-gray-200'
+                                    }`}
+                                  >
+                                    {btn.label}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+                            <input
+                              type="text"
+                              value={checklistRemarks[item.itemId] || ''}
+                              onChange={(e) => {
+                                const v = formatTechnicalSymbolsLive(e.target.value);
+                                setEditedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
+                                setChecklistRemarks((prev) => ({ ...prev, [item.itemId]: v }));
+                              }}
+                              placeholder="Keterangan (opsional)..."
+                              className="w-full px-2.5 py-1.5 text-[11px] bg-gray-50 border border-gray-200 rounded-lg"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 
         {/* ================= STEP 3 ================= */}
         {step === 3 && (
           <div className="space-y-4">
+            <TechnicalSymbolBar compact />
+
+            {isNarrativeStale && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-amber-900">
+                  🔄 Data pengukuran / checklist baru saja diubah. Perbarui narasi agar angkanya tetap sinkron.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const def = buildDefaultNarratives();
+                    setVisualSummary(def.visualText);
+                    setMeasurementSummary(def.measText);
+                    setConclusion(def.concText);
+                    setRecommendations(def.recText);
+                    setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+                    showNotice('success', 'Narasi baku diperbarui sesuai data terbaru.');
+                  }}
+                  className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0"
+                >
+                  ↻ Perbarui Narasi Baku
+                </button>
+              </div>
+            )}
+
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
@@ -1826,6 +2755,8 @@ export function IppReportWizard({
                       setMeasurementSummary(def.measText);
                       setConclusion(def.concText);
                       setRecommendations(def.recText);
+                      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+                      showNotice('info', 'Narasi dikembalikan ke template baku terbaru.');
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-gray-100 text-gray-700 text-[11px] font-bold"
                   >
@@ -1837,7 +2768,7 @@ export function IppReportWizard({
                     disabled={aiNarrativeLoading}
                     className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    {aiNarrativeLoading ? 'Memoles...' : '✨ Poles Narasi AI (Pro)'}
+                    {aiNarrativeLoading ? '⏳ Memoles AI...' : '✨ Poles Narasi AI'}
                   </button>
                 </div>
               </div>
@@ -1853,7 +2784,7 @@ export function IppReportWizard({
                   <textarea
                     rows={sec.rows}
                     value={sec.val}
-                    onChange={(e) => sec.set(e.target.value)}
+                    onChange={(e) => sec.set(formatTechnicalSymbolsLive(e.target.value))}
                     className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl leading-relaxed"
                   />
                 </div>
@@ -2072,19 +3003,19 @@ export function IppReportWizard({
         )}
       </ReportWorkspaceLayout>
 
-      {/* Modal Pilih Foto untuk AI Vision OCR */}
+      {/* Modal Pilih / Upload Foto untuk AI Vision OCR */}
       {showOcrModal && (
         <div
           className="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4"
           onClick={() => setShowOcrModal(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-lg w-full p-4 space-y-3 max-h-[80vh] overflow-y-auto shadow-xl"
+            className="bg-white text-gray-900 rounded-2xl max-w-lg w-full p-4 space-y-3 max-h-[82vh] overflow-y-auto shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-extrabold text-gray-800">
-                Pilih Foto Layar Earth Tester untuk Dibaca AI
+                Baca Layar Earth Tester dengan AI Vision OCR
               </h4>
               <button
                 type="button"
@@ -2094,32 +3025,87 @@ export function IppReportWizard({
                 ✕
               </button>
             </div>
+
+            <input
+              ref={ocrFileInputRef}
+              type="file"
+              accept="image/*,.heic,.heif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) handleOcrDirectFile(file);
+              }}
+            />
+
             {ocrLoading ? (
               <p className="text-xs text-center py-8 font-bold text-indigo-600">
-                ⏳ Membaca angka alat ukur dengan Gemini Flash...
+                ⏳ Membaca angka alat ukur dengan Gemini AI...
               </p>
             ) : (
-              <div className="grid grid-cols-2 gap-2">
-                {photos.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleRunOcrOnPhoto(p)}
-                    className="border border-gray-200 rounded-xl overflow-hidden hover:border-indigo-500 text-left"
-                  >
-                    <img
-                      src={p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '')}
-                      alt={p.caption}
-                      onError={(e) => {
-                        e.currentTarget.style.opacity = '0.25';
-                      }}
-                      className="w-full h-28 object-cover bg-gray-100"
-                    />
-                    <p className="p-1.5 text-[10px] font-semibold text-gray-600 truncate">{p.caption}</p>
-                  </button>
-                ))}
+              <div className="space-y-3">
+                {/* Upload / Drag & Drop Langsung Foto Alat Ukur */}
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => ocrFileInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const file = e.dataTransfer?.files?.[0];
+                    if (file) handleOcrDirectFile(file);
+                  }}
+                  className="p-4 rounded-xl border-2 border-dashed border-indigo-300 bg-indigo-50/50 hover:bg-indigo-50 text-center cursor-pointer transition-colors"
+                >
+                  <p className="text-xs font-extrabold text-indigo-800">
+                    📤 Upload atau Drag &amp; Drop Foto Layar Earth Tester
+                  </p>
+                  <p className="text-[10.5px] text-indigo-600 mt-0.5">
+                    Otomatis dibaca AI &amp; ditambahkan ke galeri dokumentasi laporan
+                  </p>
+                </div>
+
+                {photos.length > 0 && (
+                  <>
+                    <p className="text-[11px] font-bold text-gray-500">
+                      Atau pilih dari foto yang sudah ada ({photos.length}):
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {photos.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => handleRunOcrOnPhoto(p)}
+                          className="border border-gray-200 rounded-xl overflow-hidden hover:border-indigo-500 text-left"
+                        >
+                          <img
+                            src={p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '')}
+                            alt={p.caption}
+                            onError={(e) => {
+                              e.currentTarget.style.opacity = '0.25';
+                            }}
+                            className="w-full h-28 object-cover bg-gray-100"
+                          />
+                          <p className="p-1.5 text-[10px] font-semibold text-gray-600 truncate">{p.caption}</p>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowOcrModal(false)}
+              className="w-full py-2 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold hover:bg-gray-200"
+            >
+              ✕ Tutup
+            </button>
           </div>
         </div>
       )}

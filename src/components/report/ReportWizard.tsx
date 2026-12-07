@@ -1,15 +1,16 @@
 // src/components/report/ReportWizard.tsx
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import { db, SessionRepository } from '../../db/db';
+import { pullInspectionsFromDrive } from '../../services/syncService';
 import { getConfigByCode, mapObjectTypeToCode } from '../../report-configs/registry';
 import { FormulaEngine } from '../../engines/FormulaEngine';
 import { ValidationEngine } from '../../engines/ValidationEngine';
 import { ImageCompressor } from '../../engines/ImageCompressor';
-import { SequenceGenerator } from '../../engines/SequenceGenerator';
 import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
 import { IppReportWizard } from './IppReportWizard';
 import { IlReportWizard } from './IlReportWizard';
+import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
@@ -29,13 +30,38 @@ import {
 
 interface ReportWizardProps {
   reportId: number | null; // null jika buat baru
+  initialInstantType?: 'IPP' | 'IL' | null;
   onClose: () => void;
 }
 
-export function ReportWizard({ reportId, onClose }: ReportWizardProps) {
+function formatRelativeUploadTime(ts?: number): string {
+  if (!ts) return '';
+  const diffSec = Math.floor((Date.now() - ts) / 1000);
+  if (diffSec < 60) return 'Baru saja';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} mnt lalu`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} jam lalu`;
+  const diffDays = Math.floor(diffSec / 86400);
+  if (diffDays === 1) return 'Kemarin';
+  if (diffDays < 7) return `${diffDays} hari lalu`;
+  return new Date(ts).toLocaleDateString('id-ID', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+export function ReportWizard({ reportId, initialInstantType = null, onClose }: ReportWizardProps) {
   const [currentStep, setCurrentStep] = useState(1);
   const [inspectionsList, setInspectionsList] = useState<any[]>([]);
   const [selectedInspection, setSelectedInspection] = useState<any>(null);
+
+  // Filter & Search state untuk Step 1 (Riwayat Unit Terupload)
+  const [sourceSearch, setSourceSearch] = useState('');
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<'all' | 'IPP' | 'IL' | 'OTHER'>('all');
+  const [sourceTimeFilter, setSourceTimeFilter] = useState<string>('all'); // 'all' | 'today' | '7d' | '30d' | 'YYYY'
+  const [sourceStatusFilter, setSourceStatusFilter] = useState<'all' | 'synced' | 'draft'>('all');
+  const [sourceOnlyWithPhotos, setSourceOnlyWithPhotos] = useState(false);
+  const [sourceViewMode, setSourceViewMode] = useState<'recent' | 'byClient'>('recent');
+  const [sourceVisibleLimit, setSourceVisibleLimit] = useState(15);
+  const [openSourceClients, setOpenSourceClients] = useState<Set<string>>(new Set());
+  const [pullingSources, setPullingSources] = useState(false);
+  const [pullSourceNote, setPullSourceNote] = useState<string | null>(null);
   
   // Wizard State
   const [formData, setFormData] = useState<Record<string, any>>({
@@ -59,7 +85,7 @@ export function ReportWizard({ reportId, onClose }: ReportWizardProps) {
     tinggiTiangPenerima: 0,
     tinggiBangunan: 0,
     jumlahDownConductor: 1,
-    jenisDownConductor: 'Kabel BC 50 mm2',
+    jenisDownConductor: 'Kabel BC 50 mm²',
     ukuranDownConductor: 50,
     jumlahBoxKontrol: 1,
     jumlahElektrodaPembumian: 1
@@ -102,17 +128,73 @@ export function ReportWizard({ reportId, onClose }: ReportWizardProps) {
     return unregister;
   }, [currentStep, onClose, isDelegatedToSpecialist]);
 
+  const loadSourceInspections = useCallback(async () => {
+    const [synced, drafts] = await Promise.all([
+      SessionRepository.getHistory(),
+      SessionRepository.getDrafts(),
+    ]);
+    const merged = [...synced, ...drafts].sort(
+      (a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0)
+    );
+    setInspectionsList(merged);
+  }, []);
+
+  const handlePullLatestSources = async () => {
+    if (!navigator.onLine) {
+      setPullSourceNote('Perangkat sedang offline.');
+      return;
+    }
+    setPullingSources(true);
+    setPullSourceNote(null);
+    try {
+      const res = await pullInspectionsFromDrive();
+      await loadSourceInspections();
+      setPullSourceNote(
+        res.pulled > 0
+          ? `✅ ${res.pulled} sesi inspeksi terbaru ditarik dari Google Drive.`
+          : '✅ Daftar riwayat unit sudah paling baru.'
+      );
+    } catch (err: any) {
+      setPullSourceNote(`⚠️ Gagal menarik data Drive: ${err?.message || 'error'}`);
+    } finally {
+      setPullingSources(false);
+    }
+  };
+
+  const handleStartInstantReport = useCallback((code: 'IPP' | 'IL') => {
+    const todayIso = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' });
+    setLoadedReportData(null);
+    setReportNum('');
+    setCalculations(null);
+    setAiNarrative(null);
+    setBapAttachments([]);
+    setExtraAttachments([]);
+    setGenLink('');
+    setGenStatus('');
+    setErrors([]);
+    setChecklistRemarks({});
+    setTypeCode(code);
+    setSelectedInspection({
+      id: '',
+      isInstant: true,
+      clientName: '',
+      objectType: code === 'IPP' ? 'Penyalur Petir' : 'Listrik',
+      tanggal_inspeksi: todayIso,
+      unitData: {},
+      photos: [],
+    });
+    setSelectedPhotos([]);
+    setCurrentStep(2);
+  }, []);
+
   useEffect(() => {
     loadSourceInspections();
     if (reportId) {
       loadExistingReport(reportId);
+    } else if (initialInstantType) {
+      handleStartInstantReport(initialInstantType);
     }
-  }, [reportId]);
-
-  const loadSourceInspections = async () => {
-    const list = await SessionRepository.getHistory();
-    setInspectionsList(list);
-  };
+  }, [reportId, initialInstantType, loadSourceInspections, handleStartInstantReport]);
 
   const loadExistingReport = async (id: number) => {
     try {
@@ -765,54 +847,511 @@ export function ReportWizard({ reportId, onClose }: ReportWizardProps) {
     </div>
   ) : null;
 
+  // --- FILTER & SEARCH UNTUK STEP 1 (RIWAYAT UNIT TERUPLOAD) ---
+  const sourceAvailableYears = useMemo(() => {
+    const yrs = new Set<string>();
+    inspectionsList.forEach((insp) => {
+      const ts = insp.updatedAt || insp.createdAt;
+      if (ts) yrs.add(String(new Date(ts).getFullYear()));
+      const tgl = String(insp.unitData?.tanggal_inspeksi || '');
+      const ym = tgl.match(/^(\d{4})/);
+      if (ym) yrs.add(ym[1]);
+    });
+    return Array.from(yrs).sort((a, b) => b.localeCompare(a));
+  }, [inspectionsList]);
+
+  const sourceTypeCounts = useMemo(() => {
+    let ipp = 0;
+    let il = 0;
+    let other = 0;
+    inspectionsList.forEach((insp) => {
+      const code = mapObjectTypeToCode(String(insp.objectType || ''));
+      if (code === 'IPP') ipp++;
+      else if (code === 'IL') il++;
+      else other++;
+    });
+    return { all: inspectionsList.length, ipp, il, other };
+  }, [inspectionsList]);
+
+  const filteredInspections = useMemo(() => {
+    const q = sourceSearch.toLowerCase().trim();
+    const now = Date.now();
+    const todayStr = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' });
+
+    return inspectionsList.filter((insp) => {
+      const code = mapObjectTypeToCode(String(insp.objectType || ''));
+      if (sourceTypeFilter === 'IPP' && code !== 'IPP') return false;
+      if (sourceTypeFilter === 'IL' && code !== 'IL') return false;
+      if (sourceTypeFilter === 'OTHER' && (code === 'IPP' || code === 'IL')) return false;
+
+      if (sourceStatusFilter !== 'all' && insp.status !== sourceStatusFilter) return false;
+
+      const photoCount = Math.max(insp.photos?.length || 0, insp.drivePhotoIds?.length || 0, insp.photosUploaded || 0);
+      if (sourceOnlyWithPhotos && photoCount === 0) return false;
+
+      const ts = Number(insp.updatedAt || insp.createdAt || 0);
+      if (sourceTimeFilter === 'today') {
+        const itemDay = ts ? new Date(ts).toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' }) : '';
+        if (itemDay !== todayStr) return false;
+      } else if (sourceTimeFilter === '7d') {
+        if (!ts || now - ts > 7 * 86400 * 1000) return false;
+      } else if (sourceTimeFilter === '30d') {
+        if (!ts || now - ts > 30 * 86400 * 1000) return false;
+      } else if (sourceTimeFilter !== 'all') {
+        const yr = ts ? String(new Date(ts).getFullYear()) : '';
+        const tglYr = String(insp.unitData?.tanggal_inspeksi || '').slice(0, 4);
+        if (yr !== sourceTimeFilter && tglYr !== sourceTimeFilter) return false;
+      }
+
+      if (q) {
+        const u = insp.unitData || {};
+        const hay = [
+          insp.clientName,
+          insp.objectType,
+          code,
+          u.namaUnit,
+          u.lokasiUnit,
+          u.lokasiPemasangan,
+          u.lokasiPanel,
+          u.nomorSeri,
+          u.nomorUnit,
+          u.merekModel,
+          u.merkType,
+          u.tanggal_inspeksi,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    inspectionsList,
+    sourceSearch,
+    sourceTypeFilter,
+    sourceTimeFilter,
+    sourceStatusFilter,
+    sourceOnlyWithPhotos,
+  ]);
+
+  const groupedSourcesByClient = useMemo(() => {
+    const map = new Map<string, any[]>();
+    filteredInspections.forEach((insp) => {
+      const client = String(insp.clientName || 'Klien Tanpa Nama').trim();
+      if (!map.has(client)) map.set(client, []);
+      map.get(client)!.push(insp);
+    });
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [filteredInspections]);
+
+  const hasSourceFilters =
+    sourceSearch.trim() !== '' ||
+    sourceTypeFilter !== 'all' ||
+    sourceTimeFilter !== 'all' ||
+    sourceStatusFilter !== 'all' ||
+    sourceOnlyWithPhotos;
+
+  const resetSourceFilters = () => {
+    setSourceSearch('');
+    setSourceTypeFilter('all');
+    setSourceTimeFilter('all');
+    setSourceStatusFilter('all');
+    setSourceOnlyWithPhotos(false);
+    setSourceVisibleLimit(15);
+  };
+
   if (currentStep === 1) {
+    const pagedSources = filteredInspections.slice(0, sourceVisibleLimit);
+
+    const renderSourceCard = (insp: any) => {
+      const resolvedCode = mapObjectTypeToCode(String(insp.objectType || ''));
+      const ts = Number(insp.updatedAt || insp.createdAt || 0);
+      const relTime = formatRelativeUploadTime(ts);
+      const photoCount = Math.max(
+        insp.photos?.length || 0,
+        insp.drivePhotoIds?.length || 0,
+        insp.photosUploaded || 0
+      );
+      const unitLabel = insp.unitData?.namaUnit || insp.unitData?.lokasiPemasangan || insp.unitData?.lokasiPanel || '';
+      const lokasi = insp.unitData?.lokasiUnit || insp.unitData?.lokasiPemasangan || '';
+      const tglInspeksi = insp.unitData?.tanggal_inspeksi || '';
+
+      return (
+        <button
+          key={insp.id}
+          type="button"
+          onClick={() => handleSelectInspection(insp)}
+          className="w-full text-left border border-gray-200 p-3.5 rounded-xl hover:border-emerald-500 hover:bg-emerald-50/20 flex items-center justify-between gap-3 transition-all bg-white"
+        >
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold border ${
+                  resolvedCode === 'IPP'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : resolvedCode === 'IL'
+                    ? 'bg-blue-50 text-blue-800 border-blue-200'
+                    : 'bg-gray-100 text-gray-700 border-gray-200'
+                }`}
+              >
+                {resolvedCode === 'IPP' ? '🌩️ IPP' : resolvedCode === 'IL' ? '⚡ IL' : insp.objectType}
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                  insp.status === 'synced'
+                    ? 'bg-emerald-50 text-emerald-700'
+                    : 'bg-amber-50 text-amber-700'
+                }`}
+              >
+                {insp.status === 'synced' ? '☁️ Synced' : '📝 Draft Lokal'}
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold ${
+                  photoCount > 0 ? 'bg-slate-100 text-slate-700' : 'bg-gray-50 text-gray-400'
+                }`}
+              >
+                📷 {photoCount} foto
+              </span>
+              {relTime && (
+                <span className="text-[10px] text-gray-400 font-semibold ml-auto">
+                  🕐 {relTime}
+                </span>
+              )}
+            </div>
+            <p className="text-xs font-extrabold text-gray-900 truncate">
+              {insp.clientName || 'Klien Tanpa Nama'}
+            </p>
+            <p className="text-[11px] text-gray-500 font-medium truncate">
+              {[unitLabel, lokasi && lokasi !== unitLabel ? `📍 ${lokasi}` : '', tglInspeksi ? `📅 ${tglInspeksi}` : '']
+                .filter(Boolean)
+                .join(' • ') || `Tipe: ${insp.objectType}`}
+            </p>
+          </div>
+          <span className="text-xs font-extrabold text-emerald-600 shrink-0 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200">
+            Pilih →
+          </span>
+        </button>
+      );
+    };
+
     return (
-      <div className="bg-white rounded-2xl border border-gray-150 shadow-sm max-w-4xl mx-auto overflow-hidden">
-        <div className="bg-gray-50 border-b border-gray-100 p-4 flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <button onClick={onClose} className="text-gray-400 hover:text-gray-600 font-black text-sm">
-              ❌ Batal
+      <div className="bg-white text-gray-900 rounded-2xl border border-gray-200 shadow-sm max-w-4xl mx-auto overflow-hidden">
+        <div className="bg-gray-50 border-b border-gray-100 px-4 py-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-3 min-w-0">
+            <button onClick={onClose} className="text-gray-500 hover:text-gray-800 font-extrabold text-xs shrink-0">
+              ← Kembali
             </button>
             <span className="h-4 w-[1px] bg-gray-200" />
-            <span className="text-xs font-bold text-gray-500">Pilih Sesi Inspeksi</span>
+            <span className="text-xs font-extrabold text-gray-800 truncate">Mulai Laporan Riksa Uji K3</span>
           </div>
+          <button
+            type="button"
+            onClick={handlePullLatestSources}
+            disabled={pullingSources}
+            className="px-2.5 py-1.5 rounded-lg bg-white border border-gray-200 hover:border-emerald-400 text-[11px] font-bold text-gray-700 disabled:opacity-50 shrink-0"
+          >
+            {pullingSources ? '⏳ Menarik...' : '🔄 Tarik Terbaru'}
+          </button>
         </div>
-        <div className="p-6 min-h-[360px] max-h-[75vh] overflow-y-auto space-y-4">
-          <h3 className="text-sm font-black text-gray-900">1. Pilih Sumber Inspeksi (Synced)</h3>
-          <p className="text-xs text-gray-500 font-medium">
-            Laporan akan dibuat dengan mengambil data dasar dari riwayat inspeksi lapangan yang sudah tersinkronisasi di bawah ini.
-          </p>
-          <div className="space-y-2.5">
-            {inspectionsList.length === 0 ? (
-              <p className="text-xs text-gray-500 text-center py-8 bg-gray-50 rounded-xl border border-dashed border-gray-200">
-                Belum ada riwayat inspeksi yang tersimpan. Lakukan inspeksi lapangan atau tarik data dari Google Drive di menu Sinkronisasi terlebih dahulu.
-              </p>
-            ) : (
-              inspectionsList.map((insp) => {
-                const parsedDate = insp.createdAt ? new Date(insp.createdAt) : null;
-                const dateLabel =
-                  parsedDate && !isNaN(parsedDate.getTime())
-                    ? parsedDate.toLocaleDateString('id-ID')
-                    : insp.unitData?.tanggal_inspeksi || '-';
-                return (
+
+        <div className="p-4 sm:p-5 space-y-5 max-h-[82vh] overflow-y-auto">
+          {/* JALUR A: BUAT LAPORAN INSTAN (BARU DARI NOL TANPA PERLU INPUT UNIT / SYNC) */}
+          <div className="rounded-2xl border-2 border-emerald-200 bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/50 p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-black uppercase tracking-wider">
+                    ⚡ Instan
+                  </span>
+                  <h3 className="text-sm font-black text-gray-900">
+                    Buat Laporan Baru dari Nol (Tanpa Data Unit / Sync)
+                  </h3>
+                </div>
+                <p className="text-[11px] text-gray-600 mt-1 leading-relaxed">
+                  Belum pernah input unit di aplikasi? Langsung buat laporan resmi di sini — Anda bisa langsung isi data (dengan auto-fill PT) dan <strong>Drag &amp; Drop foto</strong> di tahap Narasi &amp; Foto.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => handleStartInstantReport('IPP')}
+                className="group p-3.5 rounded-xl bg-white border border-amber-200 hover:border-amber-500 hover:shadow-md transition-all text-left flex items-center gap-3 active:scale-[0.99]"
+              >
+                <div className="w-11 h-11 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center text-xl shrink-0">
+                  🌩️
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-black text-gray-900 group-hover:text-amber-800">
+                    Penyalur Petir (IPP) Baru
+                  </p>
+                  <p className="text-[10.5px] text-gray-500 mt-0.5">
+                    Permenaker 02/1989 • Kalkulator Sigmat &amp; Grounding
+                  </p>
+                </div>
+                <span className="text-amber-600 font-black text-sm shrink-0">→</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleStartInstantReport('IL')}
+                className="group p-3.5 rounded-xl bg-white border border-blue-200 hover:border-blue-500 hover:shadow-md transition-all text-left flex items-center gap-3 active:scale-[0.99]"
+              >
+                <div className="w-11 h-11 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center text-xl shrink-0">
+                  ⚡
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-black text-gray-900 group-hover:text-blue-800">
+                    Instalasi Listrik (IL) Baru
+                  </p>
+                  <p className="text-[10.5px] text-gray-500 mt-0.5">
+                    PUIL 2011 • Analisis In, KHA, CB &amp; Unbalance RST
+                  </p>
+                </div>
+                <span className="text-blue-600 font-black text-sm shrink-0">→</span>
+              </button>
+            </div>
+          </div>
+
+          {/* PEMISAH */}
+          <div className="flex items-center gap-3">
+            <div className="flex-1 h-px bg-gray-200" />
+            <span className="text-[10px] font-extrabold text-gray-400 uppercase tracking-widest">
+              Atau Ambil dari Riwayat Unit Terupload
+            </span>
+            <div className="flex-1 h-px bg-gray-200" />
+          </div>
+
+          {pullSourceNote && (
+            <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800">
+              {pullSourceNote}
+            </div>
+          )}
+
+          {/* JALUR B: SEARCH & FILTER RIWAYAT UNIT TERUPLOAD */}
+          <div className="space-y-3">
+            {/* Search Box */}
+            <div className="relative">
+              <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm">🔍</span>
+              <input
+                type="text"
+                value={sourceSearch}
+                onChange={(e) => {
+                  setSourceSearch(e.target.value);
+                  setSourceVisibleLimit(15);
+                }}
+                placeholder="Cari nama PT, nama unit, lokasi, nomor seri, merek, atau tanggal..."
+                className="w-full pl-9 pr-8 py-2.5 text-xs bg-gray-50 text-gray-900 border border-gray-200 rounded-xl focus:outline-none focus:border-emerald-500 focus:bg-white"
+              />
+              {sourceSearch && (
+                <button
+                  type="button"
+                  onClick={() => setSourceSearch('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-700 text-xs font-bold px-1"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            {/* Filter Chips Tipe Alat */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { key: 'all', label: `Semua (${sourceTypeCounts.all})` },
+                { key: 'IPP', label: `🌩️ Penyalur Petir (${sourceTypeCounts.ipp})` },
+                { key: 'IL', label: `⚡ Listrik (${sourceTypeCounts.il})` },
+                ...(sourceTypeCounts.other > 0 ? [{ key: 'OTHER', label: `Lainnya (${sourceTypeCounts.other})` }] : []),
+              ].map((chip) => (
+                <button
+                  key={chip.key}
+                  type="button"
+                  onClick={() => {
+                    setSourceTypeFilter(chip.key as any);
+                    setSourceVisibleLimit(15);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all ${
+                    sourceTypeFilter === chip.key
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-gray-600 border-gray-200 hover:border-emerald-300'
+                  }`}
+                >
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Bar Filter Waktu, Status, Foto & Mode Tampilan */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <select
+                value={sourceTimeFilter}
+                onChange={(e) => {
+                  setSourceTimeFilter(e.target.value);
+                  setSourceVisibleLimit(15);
+                }}
+                className="px-2.5 py-2 text-xs font-semibold bg-gray-50 text-gray-800 border border-gray-200 rounded-xl"
+              >
+                <option value="all">Semua Waktu</option>
+                <option value="today">Hari Ini</option>
+                <option value="7d">7 Hari Terakhir</option>
+                <option value="30d">30 Hari Terakhir</option>
+                {sourceAvailableYears.map((yr) => (
+                  <option key={yr} value={yr}>
+                    Tahun {yr}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={sourceStatusFilter}
+                onChange={(e) => {
+                  setSourceStatusFilter(e.target.value as any);
+                  setSourceVisibleLimit(15);
+                }}
+                className="px-2.5 py-2 text-xs font-semibold bg-gray-50 text-gray-800 border border-gray-200 rounded-xl"
+              >
+                <option value="all">Synced &amp; Draft</option>
+                <option value="synced">☁️ Synced Saja</option>
+                <option value="draft">📝 Draft Lokal</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setSourceOnlyWithPhotos((v) => !v)}
+                className={`px-2.5 py-2 text-xs font-bold rounded-xl border transition-all ${
+                  sourceOnlyWithPhotos
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-400'
+                    : 'bg-gray-50 text-gray-600 border-gray-200'
+                }`}
+              >
+                {sourceOnlyWithPhotos ? '✓ Ada Foto Saja' : '📷 Semua Foto'}
+              </button>
+
+              <div className="inline-flex bg-gray-100 p-0.5 rounded-xl">
+                <button
+                  type="button"
+                  onClick={() => setSourceViewMode('recent')}
+                  className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold transition-all ${
+                    sourceViewMode === 'recent' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-500'
+                  }`}
+                >
+                  🕐 Terbaru
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSourceViewMode('byClient')}
+                  className={`flex-1 py-1.5 rounded-lg text-[11px] font-bold transition-all ${
+                    sourceViewMode === 'byClient' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-500'
+                  }`}
+                >
+                  🏢 Per PT
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-gray-500 font-semibold px-0.5">
+              <span>
+                Menampilkan {sourceViewMode === 'recent' ? Math.min(pagedSources.length, filteredInspections.length) : filteredInspections.length} dari {filteredInspections.length} sesi inspeksi
+              </span>
+              {hasSourceFilters && (
+                <button
+                  type="button"
+                  onClick={resetSourceFilters}
+                  className="text-emerald-700 font-bold hover:underline"
+                >
+                  ↺ Reset Filter
+                </button>
+              )}
+            </div>
+
+            {/* Daftar Hasil Unit Terupload */}
+            {filteredInspections.length === 0 ? (
+              <div className="text-center py-8 px-4 bg-gray-50 rounded-xl border border-dashed border-gray-200 space-y-2">
+                <p className="text-xs font-bold text-gray-600">
+                  {hasSourceFilters
+                    ? 'Tidak ada unit yang cocok dengan pencarian / filter Anda.'
+                    : 'Belum ada riwayat inspeksi yang tersimpan.'}
+                </p>
+                <p className="text-[11px] text-gray-500">
+                  {hasSourceFilters
+                    ? 'Coba ubah kata kunci, tekan Reset Filter, atau langsung buat Laporan Instan di atas.'
+                    : 'Anda tetap bisa langsung membuat laporan baru menggunakan tombol Laporan Instan (IPP / IL) di atas!'}
+                </p>
+                {hasSourceFilters && (
                   <button
-                    key={insp.id}
                     type="button"
-                    onClick={() => handleSelectInspection(insp)}
-                    className="w-full text-left border border-gray-200 p-4 rounded-xl hover:border-emerald-500 hover:bg-emerald-50/10 flex justify-between items-center transition-all"
+                    onClick={resetSourceFilters}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-gray-300 text-xs font-bold text-gray-700 hover:bg-gray-100"
                   >
-                    <div className="min-w-0 pr-3">
-                      <p className="text-xs font-bold text-gray-800 truncate">{insp.clientName}</p>
-                      <p className="text-[10px] text-gray-500 font-semibold mt-0.5 truncate">
-                        Tipe: {insp.objectType} | {dateLabel}
-                      </p>
-                    </div>
-                    <span className="text-xs font-bold text-emerald-600 shrink-0">Pilih →</span>
+                    Reset Semua Filter
                   </button>
-                );
-              })
+                )}
+              </div>
+            ) : sourceViewMode === 'recent' ? (
+              <div className="space-y-2">
+                {pagedSources.map(renderSourceCard)}
+                {filteredInspections.length > sourceVisibleLimit && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setSourceVisibleLimit((prev) => prev + 20)}
+                      className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-xs font-bold text-gray-700"
+                    >
+                      Tampilkan Lebih Banyak ({filteredInspections.length - sourceVisibleLimit} lagi)
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {groupedSourcesByClient.map(([clientName, items]) => {
+                  const isOpen = openSourceClients.has(clientName);
+                  return (
+                    <div key={clientName} className="border border-gray-200 rounded-xl overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenSourceClients((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(clientName)) next.delete(clientName);
+                            else next.add(clientName);
+                            return next;
+                          })
+                        }
+                        className="w-full px-3.5 py-2.5 bg-gray-50 hover:bg-gray-100 flex items-center justify-between gap-2 text-left"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="text-sm">🏢</span>
+                          <span className="text-xs font-extrabold text-gray-900 truncate">{clientName}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
+                            {items.length} unit
+                          </span>
+                        </div>
+                        <span className="text-xs text-gray-500">{isOpen ? '▲' : '▼'}</span>
+                      </button>
+                      {isOpen && (
+                        <div className="p-2.5 space-y-2 bg-white border-t border-gray-100">
+                          {items.map(renderSourceCard)}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </div>
+        </div>
+
+        {/* Footer Bawah Thumb-Friendly */}
+        <div className="bg-gray-50 border-t border-gray-100 px-4 py-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="w-full py-2.5 rounded-xl bg-white border border-gray-200 text-gray-700 text-xs font-bold hover:bg-gray-100"
+          >
+            ✕ Batalkan &amp; Tutup Wizard
+          </button>
         </div>
       </div>
     );
@@ -833,7 +1372,10 @@ export function ReportWizard({ reportId, onClose }: ReportWizardProps) {
         </div>
       )}
 
-      <div className="bg-white rounded-2xl border border-gray-200 p-4">
+      <div className="bg-white text-gray-900 rounded-2xl border border-gray-200 p-4 space-y-3">
+        {(currentStep === 2 || currentStep === 3 || currentStep === 4 || currentStep === 7) && (
+          <TechnicalSymbolBar compact />
+        )}
 
         {/* STEP 2: DATA UMUM */}
         {currentStep === 2 && (

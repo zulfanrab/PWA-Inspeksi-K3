@@ -115,7 +115,7 @@ const SPECIFIC_FIELDS: Record<string, FieldDef[]> = {
     { name: 'radiusPerlindungan',       label: 'Radius Perlindungan',         type: 'text',   placeholder: '70 Meter' },
     { name: 'jumlahAirTerminal',        label: 'Jumlah Air Terminal',         type: 'text',   placeholder: '1 unit' },
     { name: 'jumlahDownConductor',      label: 'Jumlah Penghantar Penurunan', type: 'text',   placeholder: '1 buah' },
-    { name: 'jenisDownConductor',       label: 'Jenis Penghantar Penurunan',  type: 'text',   placeholder: 'BC 50 mm2' },
+    { name: 'jenisDownConductor',       label: 'Jenis Penghantar Penurunan',  type: 'text',   placeholder: 'BC 50 mm²' },
     { name: 'hasilUkurSigmat',          label: 'Hasil Ukur Sigmat (Diameter)',type: 'number', unit: 'mm', placeholder: '8.24' },
     { name: 'jumlahBoxKontrol',         label: 'Jumlah Box Kontrol',          type: 'text',   placeholder: '1 unit' },
     { name: 'jumlahElektrodaPembumian', label: 'Jumlah Elektroda Pembumian',  type: 'text',   placeholder: '1 buah' },

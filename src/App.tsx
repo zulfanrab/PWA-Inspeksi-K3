@@ -135,7 +135,7 @@ const SPECIFIC_FIELDS: Record<string, FieldDef[]> = {
     { name: 'radiusPerlindungan',       label: 'Radius Perlindungan',         type: 'text',   placeholder: '70 Meter' },
     { name: 'jumlahAirTerminal',        label: 'Jumlah Air Terminal',         type: 'text',   placeholder: '1 unit' },
     { name: 'jumlahDownConductor',      label: 'Jumlah Penghantar Penurunan', type: 'text',   placeholder: '1 buah' },
-    { name: 'jenisDownConductor',       label: 'Jenis Penghantar Penurunan',  type: 'text',   placeholder: 'BC 50 mm2' },
+    { name: 'jenisDownConductor',       label: 'Jenis Penghantar Penurunan',  type: 'text',   placeholder: 'BC 50 mm²' },
     { name: 'hasilUkurSigmat',          label: 'Hasil Ukur Sigmat (Diameter)',type: 'number', unit: 'mm', placeholder: '8.24' },
     { name: 'jumlahBoxKontrol',         label: 'Jumlah Box Kontrol',          type: 'text',   placeholder: '1 unit' },
     { name: 'jumlahElektrodaPembumian', label: 'Jumlah Elektroda Pembumian',  type: 'text',   placeholder: '1 buah' },
@@ -522,6 +522,7 @@ export default function App() {
   const [currentUserName, setCurrentUserName] = useState<string>(() => localStorage.getItem('aksara_user_name') || '');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => !!localStorage.getItem('aksara_user_email'));
   const [selectedReportId, setSelectedReportId] = useState<number | null>(null);
+  const [instantReportType, setInstantReportType] = useState<'IPP' | 'IL' | null>(null);
   const [roleChecked, setRoleChecked] = useState(false);
 
   // Global Non-Blocking Toast
@@ -1660,8 +1661,18 @@ const handleDelete = async (id: string) => {
 
         {view === 'REPORT_DASHBOARD' && (
           <ReportDashboard
-            onNewReport={() => navigateTo('REPORT_WIZARD')}
+            onNewReport={() => {
+              setSelectedReportId(null);
+              setInstantReportType(null);
+              navigateTo('REPORT_WIZARD');
+            }}
+            onInstantReport={(code) => {
+              setSelectedReportId(null);
+              setInstantReportType(code);
+              navigateTo('REPORT_WIZARD');
+            }}
             onEditReport={(id) => {
+              setInstantReportType(null);
               setSelectedReportId(id);
               navigateTo('REPORT_WIZARD');
             }}
@@ -1672,8 +1683,10 @@ const handleDelete = async (id: string) => {
         {view === 'REPORT_WIZARD' && (
           <ReportWizard
             reportId={selectedReportId}
+            initialInstantType={instantReportType}
             onClose={() => {
               setSelectedReportId(null);
+              setInstantReportType(null);
               goBack();
             }}
           />

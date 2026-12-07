@@ -85,7 +85,7 @@ export function ReportWorkspaceLayout({
     return (
       <div
         ref={workspaceRef}
-        className={`flex bg-gray-50 border border-gray-200 rounded-2xl overflow-hidden shadow-sm ${
+        className={`flex bg-gray-50 text-gray-900 border border-gray-200 rounded-2xl overflow-hidden shadow-sm ${
           showDesktopPreview ? 'h-[calc(100vh-92px)] min-h-[480px]' : 'h-[calc(100vh-92px)] min-h-[480px]'
         } ${isDraggingSplit ? 'select-none' : ''}`}
       >
@@ -152,7 +152,7 @@ export function ReportWorkspaceLayout({
 
   // MOBILE / TABLET LAYOUT (< 1024px)
   return (
-    <div className="min-h-screen bg-gray-50 pb-28">
+    <div className="min-h-screen bg-gray-50 text-gray-900 pb-28">
       <div
         className="sticky z-20 bg-white border-b border-gray-200 px-4 py-3"
         style={{ top: 'calc(52px + env(safe-area-inset-top, 0px))' }}

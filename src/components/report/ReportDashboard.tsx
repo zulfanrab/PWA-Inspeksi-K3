@@ -6,6 +6,7 @@ import { parseApiJson } from '../../utils/reportHelpers';
 
 interface ReportDashboardProps {
   onNewReport: () => void;
+  onInstantReport?: (typeCode: 'IPP' | 'IL') => void;
   onEditReport: (reportId: number) => void;
   setCurrentView: (view: any) => void;
 }
@@ -35,7 +36,7 @@ function getTypeLabel(code: string): string {
   return upper || 'Laporan K3';
 }
 
-export function ReportDashboard({ onNewReport, onEditReport }: ReportDashboardProps) {
+export function ReportDashboard({ onNewReport, onInstantReport, onEditReport }: ReportDashboardProps) {
   const [reports, setReports] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -462,7 +463,7 @@ export function ReportDashboard({ onNewReport, onEditReport }: ReportDashboardPr
   };
 
   return (
-    <div className="w-full max-w-full min-w-0 space-y-4">
+    <div className="w-full max-w-full min-w-0 space-y-4 text-gray-900">
       {/* Header + Stats */}
       <div className="bg-white p-4 sm:p-5 rounded-2xl border border-gray-200 shadow-sm space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -494,6 +495,29 @@ export function ReportDashboard({ onNewReport, onEditReport }: ReportDashboardPr
             </button>
           </div>
         </div>
+
+        {/* Shortcut 1-Klik Laporan Instan (Tanpa Harus Input Unit/Sync Dulu) */}
+        {onInstantReport && (
+          <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+            <span className="text-[11px] font-extrabold text-emerald-900 px-1">
+              ⚡ Buat Instan (Baru dari Nol):
+            </span>
+            <button
+              type="button"
+              onClick={() => onInstantReport('IPP')}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold transition-all active:scale-95 shadow-2xs"
+            >
+              🌩️ Penyalur Petir (IPP)
+            </button>
+            <button
+              type="button"
+              onClick={() => onInstantReport('IL')}
+              className="px-3 py-1.5 rounded-lg bg-white hover:bg-blue-50 border border-blue-300 text-blue-900 text-xs font-bold transition-all active:scale-95 shadow-2xs"
+            >
+              ⚡ Instalasi Listrik (IL)
+            </button>
+          </div>
+        )}
 
         {/* Mini Stats */}
         <div className="grid grid-cols-3 gap-2 pt-1">

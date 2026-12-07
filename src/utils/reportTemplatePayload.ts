@@ -1,6 +1,7 @@
 // src/utils/reportTemplatePayload.ts
 import type PizZip from 'pizzip';
 import { computeIlAnalysis } from '../report-configs/instalasi-listrik/formulas';
+import { deepFormatTechnicalSymbols } from './symbolFormatter';
 
 export interface PreviewPhotoItem {
   id: string;
@@ -285,7 +286,7 @@ export function buildTemplateRenderData(
 
   const sec = preview.narratives || {};
 
-  return {
+  return deepFormatTechnicalSymbols({
     ...sanitizedTech,
 
     companyName: preview.generalData.companyName || '',
@@ -338,5 +339,5 @@ export function buildTemplateRenderData(
     photos: includeMedia
       ? preview.gridPhotos.map((p) => ({ image: pickPhotoDataUrl(p), caption: p.caption }))
       : [],
-  };
+  });
 }

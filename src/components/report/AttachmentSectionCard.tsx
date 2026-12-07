@@ -1,5 +1,5 @@
 // src/components/report/AttachmentSectionCard.tsx
-import { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { processPdfOrImagePages } from '../../utils/skpImageHelper';
 
 export interface AttachmentPageItem {
@@ -43,13 +43,16 @@ export function AttachmentSectionCard({
   onChange,
 }: AttachmentSectionCardProps) {
   const [processing, setProcessing] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const dragDepthRef = useRef(0);
   const itemsRef = useRef(items);
   itemsRef.current = items;
 
-  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
+  const processFiles = async (files: File[]) => {
     if (files.length === 0) return;
     setProcessing(true);
+    setErrorMsg(null);
     try {
       const added: AttachmentPageItem[] = [];
       for (const file of files) {
@@ -65,11 +68,45 @@ export function AttachmentSectionCard({
       }
       onChange([...itemsRef.current, ...added]);
     } catch (err: any) {
-      alert(`Gagal memproses lampiran: ${err.message}`);
+      setErrorMsg(`Gagal memproses lampiran: ${err.message}`);
     } finally {
       setProcessing(false);
-      e.target.value = '';
     }
+  };
+
+  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    await processFiles(files);
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer.types?.includes('Files')) setIsDragging(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setIsDragging(false);
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDragging(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    await processFiles(files);
   };
 
   const handleMove = (idx: number, direction: -1 | 1) => {
@@ -100,8 +137,23 @@ export function AttachmentSectionCard({
       ? 'bg-amber-600 hover:bg-amber-700'
       : 'bg-emerald-600 hover:bg-emerald-700';
 
+  const dragBorderCls =
+    accent === 'indigo'
+      ? 'border-indigo-500 bg-indigo-50/40 ring-2 ring-indigo-200'
+      : accent === 'amber'
+      ? 'border-amber-500 bg-amber-50/40 ring-2 ring-amber-200'
+      : 'border-emerald-500 bg-emerald-50/40 ring-2 ring-emerald-200';
+
   return (
-    <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className={`bg-white rounded-2xl border-2 p-4 space-y-3 transition-all ${
+        isDragging ? dragBorderCls : 'border-gray-200'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
@@ -130,10 +182,22 @@ export function AttachmentSectionCard({
         </label>
       </div>
 
+      {errorMsg && (
+        <div className="px-3 py-2 rounded-xl bg-red-50 border border-red-200 text-[11px] font-bold text-red-700 flex items-center justify-between gap-2">
+          <span>⚠️ {errorMsg}</span>
+          <button type="button" onClick={() => setErrorMsg(null)} className="text-xs px-1">
+            ✕
+          </button>
+        </div>
+      )}
+
       {items.length === 0 ? (
-        <p className="text-xs text-gray-400 text-center py-4 bg-gray-50 rounded-xl border border-dashed border-gray-200">
-          {emptyText}
-        </p>
+        <div className="text-xs text-gray-500 text-center py-4 px-3 bg-gray-50 rounded-xl border border-dashed border-gray-300 space-y-1">
+          <p className="font-semibold text-gray-500">{emptyText}</p>
+          <p className="text-[10.5px] text-gray-400">
+            Atau tarik &amp; lepas (Drag &amp; Drop) file PDF / gambar langsung ke kotak ini
+          </p>
+        </div>
       ) : (
         <div className="space-y-2">
           {items.map((att, idx) => (

@@ -118,7 +118,7 @@ export const forms: FormFieldConfig[] = [
     section: 'technical',
     label: 'Jenis Penghantar Penurunan',
     type: 'text',
-    defaultValue: 'BC 50 mm2',
+    defaultValue: 'BC 50 mm²',
     required: true,
     mappedPlaceholder: '{jenisDownConductor}',
   },

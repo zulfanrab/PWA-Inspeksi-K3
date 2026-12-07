@@ -1,5 +1,5 @@
 // src/components/report/IlReportWizard.tsx
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import {
   db,
   InspectorRepository,
@@ -16,6 +16,7 @@ import {
 } from '../../report-configs/instalasi-listrik/formulas';
 import { FormulaEngine } from '../../engines/FormulaEngine';
 import { ImageCompressor } from '../../engines/ImageCompressor';
+import { compressFileToDataUrl } from '../../utils/photoCompressor';
 import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
 import {
@@ -23,6 +24,18 @@ import {
   formatTanggalHuruf,
   estimateJsonPayloadBytes,
 } from '../../utils/reportHelpers';
+import {
+  formatTechnicalSymbolsLive,
+  appendUnitIfMissing,
+} from '../../utils/symbolFormatter';
+import {
+  loadClientAutoFillCatalog,
+  suggestLocalReportNumber,
+  getLastInspectorId,
+  saveLastInspectorId,
+  type ClientAutoFillEntry,
+} from '../../utils/reportAutoFill';
+import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
@@ -37,9 +50,23 @@ import {
   getJointDocPhoto,
   getOrderedDocPhotos,
   initDocPhotos,
+  normalizeSequentialOrders,
   resolveDocPhotoDataUrl,
   type DocPhotoItemState,
 } from './DocumentationPhotoPicker';
+
+const PLN_KVA_PRESETS = [
+  '16.5', '23', '33', '41.5', '53', '66', '82.5', '105', '131', '147', '164', '197', '240', '345', '555', '690', '1000',
+];
+const STANDARD_CB_RATINGS = [
+  16, 25, 32, 40, 50, 63, 80, 100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000,
+];
+
+function formatDefaultCableSizeText(mm2: string, core: string): string {
+  if (core === '1') return `4 × (1 × ${mm2}) mm²`;
+  if (core === '2') return `2 × ${mm2} mm²`;
+  return `4 × ${mm2} mm²`;
+}
 
 interface IlReportWizardProps {
   selectedInspection: any;
@@ -170,10 +197,38 @@ export function IlReportWizard({
     initialReportData?.generalData?.skpPerusahaanImage || ''
   );
 
-  // --- STEP 1: DATA UMUM ACCORDION ---
-  const [openAccordion, setOpenAccordion] = useState<'umum_identitas' | 'umum_daya' | 'umum_listrik'>('umum_identitas');
+  // --- STEP 1: DATA UMUM MULTI-ACCORDION & AUTO-FILL ---
+  const [openSections, setOpenSections] = useState<{
+    umum_identitas: boolean;
+    umum_daya: boolean;
+    umum_listrik: boolean;
+  }>({
+    umum_identitas: true,
+    umum_daya: true,
+    umum_listrik: true,
+  });
   const [reportNumber, setReportNumber] = useState<string>(initialReportData?.reportNumber || '');
   const [autoNumberLoading, setAutoNumberLoading] = useState(false);
+  const [savedReportId, setSavedReportId] = useState<number | null>(reportId);
+  const [draftSaving, setDraftSaving] = useState(false);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+  const showNotice = (type: 'success' | 'info' | 'error', text: string) => {
+    setUiNotice({ type, text });
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => setUiNotice(null), 4500);
+  };
+  useEffect(() => () => { if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current); }, []);
+
+  const [clientCatalog, setClientCatalog] = useState<ClientAutoFillEntry[]>([]);
+  const [showClientSuggest, setShowClientSuggest] = useState(false);
+  const [matchedPrevIl, setMatchedPrevIl] = useState<any>(null);
+  const [customCableTextEdited, setCustomCableTextEdited] = useState<boolean>(Boolean(initialReportData?.technicalData?.ukuranKabel));
+  const [checklistOnlyFaults, setChecklistOnlyFaults] = useState(false);
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [narrativeSyncedSnapshot, setNarrativeSyncedSnapshot] = useState<string>('');
+  const ocrFileInputRef = useRef<HTMLInputElement>(null);
 
   const unitData = selectedInspection?.unitData || {};
   const [formData, setFormData] = useState<Record<string, any>>(() => {
@@ -214,7 +269,7 @@ export function IlReportWizard({
       teganganVolt: unitData.teganganVolt ?? (is1PhaseInit ? 220 : 380),
       cosPhi: unitData.cosPhi ?? 0.8,
       jenisKabel: unitData.jenisKabel || 'NYY',
-      ukuranKabel: unitData.ukuranKabel || '4 x (1 x 10) mm2',
+      ukuranKabel: unitData.ukuranKabel || '4 × (1 × 10) mm²',
       luasPenampangMm2: initMm2,
       jumlahIntiKabel: initCore,
       instalasiKabel: initInst,
@@ -416,18 +471,95 @@ export function IlReportWizard({
       if (list.length > 0) {
         setSelectedInspectorId((prev) => {
           if (prev) return prev;
-          const matched = initialReportData?.generalData?.inspectorName
-            ? list.find((i) => i.name === initialReportData.generalData.inspectorName)
-            : list[0];
-          return matched ? matched.id : '';
+          if (initialReportData?.generalData?.inspectorName) {
+            const matched = list.find((i) => i.name === initialReportData.generalData.inspectorName);
+            if (matched) return matched.id;
+          }
+          const remembered = getLastInspectorId();
+          if (remembered && list.some((i) => i.id === remembered)) return remembered;
+          return list[0].id;
         });
       }
     };
     initInspectors();
+    loadClientAutoFillCatalog().then((cat) => {
+      if (!cancelled) setClientCatalog(cat);
+    });
     return () => {
       cancelled = true;
     };
   }, [apiBase, initialReportData]);
+
+  useEffect(() => {
+    const cleanName = String(formData.companyName || '').trim().toLowerCase();
+    if (!cleanName || clientCatalog.length === 0) {
+      setMatchedPrevIl(null);
+      return;
+    }
+    const found = clientCatalog.find((c) => c.name.toLowerCase() === cleanName);
+    if (found?.lastIlReport && found.lastIlReport.id !== savedReportId) {
+      setMatchedPrevIl(found.lastIlReport);
+    } else {
+      setMatchedPrevIl(null);
+    }
+  }, [formData.companyName, clientCatalog, savedReportId]);
+
+  const filteredClientSuggestions = useMemo(() => {
+    const q = String(formData.companyName || '').trim().toLowerCase();
+    if (!q) return clientCatalog.slice(0, 6);
+    return clientCatalog
+      .filter((c) => c.name.toLowerCase().includes(q) || c.address.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [clientCatalog, formData.companyName]);
+
+  const handleSelectClientAutoFill = (entry: ClientAutoFillEntry) => {
+    setFormData((prev) => ({
+      ...prev,
+      companyName: entry.name,
+      companyAddress: entry.address || prev.companyAddress,
+    }));
+    setShowClientSuggest(false);
+    if (entry.address) {
+      showNotice('info', `Auto-fill alamat untuk ${entry.name}.`);
+    }
+  };
+
+  const handleApplyPreviousIlData = (prevRep: any) => {
+    const tech = prevRep?.technicalData || {};
+    const gen = prevRep?.generalData || {};
+    setFormData((prev) => ({
+      ...prev,
+      companyAddress: gen.companyAddress || prev.companyAddress,
+      instalatirPemasang: tech.instalatirPemasang || prev.instalatirPemasang,
+      sumberTegangan: tech.sumberTegangan || prev.sumberTegangan,
+      sumberDayaListrik: tech.sumberDayaListrik || prev.sumberDayaListrik,
+      dayaPenerangan: tech.dayaPenerangan || prev.dayaPenerangan,
+      dayaTenaga: tech.dayaTenaga || prev.dayaTenaga,
+      jumlahPhasa: tech.jumlahPhasa || prev.jumlahPhasa,
+      frekuensi: tech.frekuensi || prev.frekuensi,
+      jenisArus: tech.jenisArus || prev.jenisArus,
+      teganganKerja: tech.teganganKerja || prev.teganganKerja,
+      lokasiPanel: tech.lokasiPanel || prev.lokasiPanel,
+      dayaTerpasangKva: tech.dayaTerpasangKva ?? prev.dayaTerpasangKva,
+      teganganVolt: tech.teganganVolt ?? prev.teganganVolt,
+      cosPhi: tech.cosPhi ?? prev.cosPhi,
+      jenisKabel: tech.jenisKabel || prev.jenisKabel,
+      ukuranKabel: tech.ukuranKabel || prev.ukuranKabel,
+      luasPenampangMm2: tech.luasPenampangMm2 || prev.luasPenampangMm2,
+      jumlahIntiKabel: tech.jumlahIntiKabel || prev.jumlahIntiKabel,
+      instalasiKabel: tech.instalasiKabel || prev.instalasiKabel,
+      khaKabel: tech.khaKabel ?? prev.khaKabel,
+      jenisProteksi: tech.jenisProteksi || prev.jenisProteksi,
+      kapasitasProteksi: tech.kapasitasProteksi ?? prev.kapasitasProteksi,
+    }));
+    showNotice('success', `Data umum & spesifikasi panel disalin dari laporan ${prevRep.reportNumber || 'sebelumnya'}.`);
+  };
+
+  const handleLocalFormatNumber = async () => {
+    const suggested = await suggestLocalReportNumber('IL', formData.reportDate);
+    setReportNumber(suggested);
+    showNotice('success', `Nomor laporan disusun otomatis: ${suggested}`);
+  };
 
   const handleSyncInspectors = async () => {
     setSyncingInspectors(true);
@@ -474,8 +606,11 @@ export function IlReportWizard({
         throw new Error(data.error || 'Gagal mengambil nomor urut otomatis.');
       }
       setReportNumber(data.fullReportNumber);
+      showNotice('success', `Nomor laporan dialokasikan: ${data.fullReportNumber}`);
     } catch (err: any) {
-      alert(`Auto Nomor gagal: ${err.message}. Silakan ketik nomor laporan secara manual.`);
+      const localFallback = await suggestLocalReportNumber('IL', formData.reportDate);
+      setReportNumber(localFallback);
+      showNotice('info', `Server nomor antrean sibuk (${err.message}). Menggunakan saran lokal: ${localFallback}`);
     } finally {
       setAutoNumberLoading(false);
     }
@@ -486,18 +621,40 @@ export function IlReportWizard({
     [inspectors, selectedInspectorId]
   );
 
-  // Field change handler with smart PUIL KHA auto-lookup & kVA sync
+  // Field change handler with smart PUIL KHA auto-lookup, 2-way kVA sync, cable size sync & symbol live format
   const handleFieldChange = (fieldId: string, value: any) => {
+    const formattedVal =
+      typeof value === 'string' &&
+      fieldId !== 'inspectionDate' &&
+      fieldId !== 'reportDate' &&
+      fieldId !== 'dayaTerpasangKva' &&
+      fieldId !== 'teganganVolt' &&
+      fieldId !== 'cosPhi' &&
+      fieldId !== 'khaKabel' &&
+      fieldId !== 'kapasitasProteksi'
+        ? formatTechnicalSymbolsLive(value)
+        : value;
+
+    if (fieldId === 'ukuranKabel') {
+      setCustomCableTextEdited(true);
+    }
+
     setFormData((prev) => {
-      const next = { ...prev, [fieldId]: value };
+      const next = { ...prev, [fieldId]: formattedVal };
 
       if (fieldId === 'sumberDayaListrik') {
-        const parsed = parseKvaNumber(value);
+        const parsed = parseKvaNumber(formattedVal);
         if (parsed) next.dayaTerpasangKva = parsed;
-      } else if (fieldId === 'dayaTerpasangKva' && !String(prev.sumberDayaListrik || '').trim()) {
-        if (String(value).trim()) next.sumberDayaListrik = `${value} kVA`;
+      } else if (fieldId === 'dayaTerpasangKva') {
+        const str = String(formattedVal ?? '').trim();
+        if (str) {
+          const prevParsed = parseKvaNumber(prev.sumberDayaListrik);
+          if (!String(prev.sumberDayaListrik || '').trim() || prevParsed === String(prev.dayaTerpasangKva)) {
+            next.sumberDayaListrik = `${str} kVA`;
+          }
+        }
       } else if (fieldId === 'jumlahPhasa') {
-        const is1Ph = String(value).includes('1');
+        const is1Ph = String(formattedVal).includes('1');
         if (is1Ph && Number(prev.teganganVolt) === 380) next.teganganVolt = 220;
         if (!is1Ph && Number(prev.teganganVolt) === 220) next.teganganVolt = 380;
         if (is1Ph && prev.teganganKerja === '220 / 380 Volt') next.teganganKerja = '220 Volt';
@@ -509,12 +666,14 @@ export function IlReportWizard({
         fieldId === 'jumlahIntiKabel' ||
         fieldId === 'instalasiKabel'
       ) {
-        const lookedUp = lookupPuilKha(
-          next.luasPenampangMm2 || '10',
-          next.jumlahIntiKabel || '3-4',
-          next.instalasiKabel || 'Di Udara'
-        );
+        const mm2 = String(next.luasPenampangMm2 || '10');
+        const core = String(next.jumlahIntiKabel || '3-4');
+        const inst = String(next.instalasiKabel || 'Di Udara');
+        const lookedUp = lookupPuilKha(mm2, core, inst);
         next.khaKabel = lookedUp !== null ? lookedUp : '';
+        if (!customCableTextEdited && (fieldId === 'luasPenampangMm2' || fieldId === 'jumlahIntiKabel')) {
+          next.ukuranKabel = formatDefaultCableSizeText(mm2, core);
+        }
       }
 
       return next;
@@ -595,6 +754,40 @@ export function IlReportWizard({
     return { visualText, testingText, concText, recText, noteText };
   };
 
+  const currentNarrativeDataSnapshot = useMemo(
+    () =>
+      JSON.stringify({
+        companyName: formData.companyName,
+        lokasiPanel: formData.lokasiPanel,
+        arusNominal: analysis.arusNominal,
+        khaKabel: analysis.khaKabel,
+        khaPass: analysis.khaPass,
+        kapasitasProteksi: analysis.kapasitasProteksi,
+        proteksiPass: analysis.proteksiPass,
+        unbalancePercent: analysis.unbalancePercent,
+        tahananPentanahan: formData.tahananPentanahan,
+        checklistFaults,
+      }),
+    [
+      formData.companyName,
+      formData.lokasiPanel,
+      formData.tahananPentanahan,
+      analysis.arusNominal,
+      analysis.khaKabel,
+      analysis.khaPass,
+      analysis.kapasitasProteksi,
+      analysis.proteksiPass,
+      analysis.unbalancePercent,
+      checklistFaults,
+    ]
+  );
+
+  const isNarrativeStale = Boolean(
+    narrativeSyncedSnapshot &&
+      narrativeSyncedSnapshot !== currentNarrativeDataSnapshot &&
+      (visualSummary || testingSummary || conclusion || recommendations)
+  );
+
   useEffect(() => {
     if (
       step === 3 &&
@@ -609,6 +802,7 @@ export function IlReportWizard({
       setConclusion(def.concText);
       setRecommendations(def.recText);
       if (!closingNote) setClosingNote(def.noteText);
+      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step]);
@@ -633,16 +827,60 @@ export function IlReportWizard({
     });
   };
 
+  const handleSetAllCategoriesGood = () => {
+    if (!config) return;
+    setChecklistResults((prev) => {
+      const next = { ...prev };
+      config.checklists.categories.forEach((cat) => {
+        if (cat.categoryId === 'pengujian') return;
+        cat.components.forEach((comp) =>
+          comp.items.forEach((item) => {
+            if (item.itemId === '4.6') next[item.itemId] = 'Tidak Ada';
+            else if (cat.categoryId === 'daerah_kerja') next[item.itemId] = 'Sesuai';
+            else next[item.itemId] = 'Baik';
+          })
+        );
+      });
+      return next;
+    });
+    showNotice('success', 'Seluruh kategori pemeriksaan visual disetel ke Baik / Sesuai.');
+  };
+
+  const recommendedCbRating = useMemo(() => {
+    const req = analysis.ratingCbHitungNum || 0;
+    if (req <= 0) return null;
+    return STANDARD_CB_RATINGS.find((r) => r >= req) ?? null;
+  }, [analysis.ratingCbHitungNum]);
+
+  const sectionCompletion = useMemo(() => {
+    const isFilled = (k: string) => {
+      const v = String(formData[k] ?? '').trim();
+      return v !== '' && v !== '-';
+    };
+    return {
+      umum_identitas: {
+        filled: ['companyName', 'companyAddress', 'instalatirPemasang', 'lokasiPanel'].filter(isFilled).length,
+        total: 4,
+      },
+      umum_daya: {
+        filled: ['sumberTegangan', 'sumberDayaListrik', 'dayaPenerangan', 'dayaTenaga'].filter(isFilled).length,
+        total: 4,
+      },
+      umum_listrik: {
+        filled: ['jumlahPhasa', 'frekuensi', 'jenisArus', 'teganganKerja'].filter(isFilled).length,
+        total: 4,
+      },
+    };
+  }, [formData]);
+
   // --- HELPER FOTO ---
   const resolvePhotoDataUrl = async (p: DocPhotoItemState): Promise<string> =>
     resolveDocPhotoDataUrl(p, apiBase);
 
   // --- AI VISION OCR CLAMP METER / THERMOGRAF ---
-  const handleRunOcrOnPhoto = async (photo: DocPhotoItemState) => {
+  const runOcrFromDataUrl = async (rawUrl: string) => {
     setOcrLoading(true);
     try {
-      const rawUrl = await resolvePhotoDataUrl(photo);
-      if (!rawUrl) throw new Error('Foto tidak tersedia.');
       const compressed = await ImageCompressor.compress(rawUrl, 1024, 0.85);
       const res = await fetch(`${apiBase}/api/report?action=vision`, {
         method: 'POST',
@@ -671,16 +909,58 @@ export function IlReportWizard({
         updates.tahananPentanahan = String(d.resistanceValue);
       }
 
+      setShowOcrModal(false);
       if (Object.keys(updates).length > 0) {
         setFormData((prev) => ({ ...prev, ...updates }));
-        alert(`Hasil pembacaan AI berhasil diterapkan (${Object.keys(updates).join(', ')}).`);
+        showNotice('success', `AI OCR berhasil menerapkan: ${Object.keys(updates).join(', ')}.`);
       } else {
-        alert('Tidak ada angka clamp meter / thermograf yang terbaca jelas dari foto.');
+        showNotice('info', 'Tidak ada angka clamp meter / thermograf yang terbaca jelas dari foto.');
       }
-      setShowOcrModal(false);
     } catch (err: any) {
-      alert(`AI Vision OCR gagal: ${err.message}`);
+      showNotice('error', `AI Vision OCR gagal: ${err.message}`);
     } finally {
+      setOcrLoading(false);
+    }
+  };
+
+  const handleRunOcrOnPhoto = async (photo: DocPhotoItemState) => {
+    setOcrLoading(true);
+    try {
+      const rawUrl = await resolvePhotoDataUrl(photo);
+      if (!rawUrl) throw new Error('Foto tidak tersedia.');
+      await runOcrFromDataUrl(rawUrl);
+    } catch (err: any) {
+      showNotice('error', `AI Vision OCR gagal: ${err.message}`);
+      setOcrLoading(false);
+    }
+  };
+
+  const handleOcrDirectFile = async (file: File) => {
+    setOcrLoading(true);
+    try {
+      const dataUrl = await compressFileToDataUrl(file, 1280, 0.85);
+      if (!dataUrl) throw new Error('Gagal membaca file foto alat ukur.');
+      setPhotos((prev) => {
+        const maxOrder = prev.reduce(
+          (max, item) => (!item.isJointPhoto && item.selectionOrder !== null && item.selectionOrder > max ? item.selectionOrder : max),
+          0
+        );
+        return normalizeSequentialOrders([
+          ...prev,
+          {
+            id: `ocr_${Date.now().toString(36)}`,
+            dataUrl,
+            fileName: file.name,
+            caption: 'Pengukuran Alat Ukur Instalasi Listrik',
+            selectionOrder: maxOrder + 1,
+            isJointPhoto: false,
+            isUploaded: true,
+          },
+        ]);
+      });
+      await runOcrFromDataUrl(dataUrl);
+    } catch (err: any) {
+      showNotice('error', `Gagal memproses foto OCR: ${err.message}`);
       setOcrLoading(false);
     }
   };
@@ -699,7 +979,7 @@ export function IlReportWizard({
 - Proteksi Utama (${analysis.jenisProteksi}): ${analysis.kapasitasProteksi} A vs 115% In = ${analysis.ratingCbHitung} A -> ${analysis.proteksiPass ? 'ACC' : 'TIDAK ACC'}
 - Beban Phasa R/S/T: ${analysis.arusR} A / ${analysis.arusS} A / ${analysis.arusT} A (Unbalance: ${analysis.unbalancePercent}% -> ${analysis.unbalancePass ? 'ACC < 20%' : 'TIDAK ACC >= 20%'})
 - Suhu R/S/T: ${formData.suhuR || '-'}°C / ${formData.suhuS || '-'}°C / ${formData.suhuT || '-'}°C
-- Tahanan Pentanahan: ${formData.tahananPentanahan || '-'} Ω (${analysis.groundingPass ? 'Memenuhi <= 5 Ω' : 'Tidak Memenuhi > 5 Ω'})
+- Tahanan Pentanahan: ${formData.tahananPentanahan || '-'} Ω (${analysis.groundingPass ? 'Memenuhi ≤ 5 Ω' : 'Tidak Memenuhi > 5 Ω'})
 - Temuan Checklist: ${checklistFaults.length > 0 ? checklistFaults.join('; ') : 'Semua komponen baik dan sesuai'}
 - Draf saat ini:
   PEMERIKSAAN: ${visualSummary}
@@ -729,25 +1009,38 @@ export function IlReportWizard({
       if (d.testResultsNarrative) setTestingSummary(d.testResultsNarrative);
       if (d.conclusion) setConclusion(d.conclusion);
       if (d.recommendations) setRecommendations(d.recommendations);
+      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+      showNotice('success', `Narasi berhasil dipoles AI (${data.modelUsed || 'Gemini'}).`);
     } catch (err: any) {
-      alert(`Gagal memoles narasi: ${err.message}`);
+      showNotice('error', `Gagal memoles narasi AI: ${err.message}`);
     } finally {
       setAiNarrativeLoading(false);
     }
   };
 
-  // --- AI AUTO-SORTIR & CAPTION FOTO ---
+  // --- AI AUTO-SORTIR & CAPTION FOTO (RESILIENT PER FOTO) ---
   const handleAutoCategorizePhotos = async () => {
     if (photos.length === 0) return;
     setAiPhotoLoading(true);
     try {
       const sample = photos.slice(0, 9);
-      const compressedList = await Promise.all(
-        sample.map(async (p) => ({
-          id: p.id,
-          dataUrl: await ImageCompressor.compress(await resolvePhotoDataUrl(p), 640, 0.7),
-        }))
+      const settled = await Promise.all(
+        sample.map(async (p) => {
+          try {
+            const raw = await resolvePhotoDataUrl(p);
+            if (!raw) return null;
+            const compressed = await ImageCompressor.compress(raw, 640, 0.7);
+            return compressed ? { id: p.id, dataUrl: compressed } : null;
+          } catch {
+            return null;
+          }
+        })
       );
+      const compressedList = settled.filter((x): x is { id: string; dataUrl: string } => Boolean(x));
+      if (compressedList.length === 0) {
+        throw new Error('Tidak ada foto yang dapat dibaca untuk dikirim ke AI.');
+      }
+
       const res = await fetch(`${apiBase}/api/report?action=vision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -768,8 +1061,9 @@ export function IlReportWizard({
       if (!res.ok || !data.success) throw new Error(data.error || 'Gagal menyusun foto otomatis.');
       const items: Array<{ id: string; caption: string; isJointPhoto?: boolean }> = data.data?.items || [];
       setPhotos((prev) => applyAiPhotoSuggestions(prev, items));
+      showNotice('success', `AI selesai menyusun & memberi caption pada ${items.length} foto.`);
     } catch (err: any) {
-      alert(`Gagal menyusun foto otomatis: ${err.message}`);
+      showNotice('error', `Gagal menyusun foto otomatis: ${err.message}`);
     } finally {
       setAiPhotoLoading(false);
     }
@@ -818,10 +1112,140 @@ export function IlReportWizard({
     }
   };
 
+  // --- SIMPAN DRAF LOKAL KAPAN SAJA ---
+  const handleSaveDraft = async () => {
+    setDraftSaving(true);
+    try {
+      const calcResult = FormulaEngine.calculate('IL', formData);
+      const gridSelected = getOrderedDocPhotos(photos);
+      const savedGrid = gridSelected.map((p) => ({
+        sourceId: p.id,
+        fileName: p.fileName,
+        driveFileId: p.driveFileId,
+        caption: p.caption || '',
+        dataUrl: p.dataUrl || '',
+      }));
+      const jointItem = getJointDocPhoto(photos);
+      const nowIso = new Date().toISOString();
+      const cloudId =
+        initialReportData?.cloudId ||
+        `IL_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`;
+      const allSafe =
+        analysis.khaPass &&
+        (analysis.kapasitasProteksiNum <= 0 || analysis.proteksiPass) &&
+        analysis.unbalancePass &&
+        analysis.groundingPass &&
+        checklistFaults.length === 0;
+
+      const draftPayload = {
+        cloudId,
+        inspectionId: selectedInspection?.id || '',
+        reportNumber: reportNumber.trim(),
+        inspectionTypeCode: 'IL',
+        configVersion: '2.0.0',
+        status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
+        docxDriveFileId: initialReportData?.docxDriveFileId || '',
+        pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
+        driveFileId: initialReportData?.driveFileId || '',
+        createdAt: initialReportData?.createdAt || nowIso,
+        generalData: {
+          companyName: formData.companyName || '',
+          companyAddress: formData.companyAddress || '',
+          inspectionDate: formData.inspectionDate || '',
+          reportDate: formData.reportDate || '',
+          inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
+          inspectorName: selectedInspector?.name || '',
+          inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
+          inspectorRegNumber: selectedInspector?.regNumber || '',
+          inspectorCertNumber: selectedInspector?.regNumber || '',
+          skpAhliImage: selectedInspector?.skpImageDataUrl || '',
+          skpPerusahaanImage: companySkpImage || '',
+        },
+        technicalData: {
+          ...formData,
+          driveFolderId: selectedInspection?.driveFolderId || '',
+          dayaAktifKw: analysis.dayaAktifKw,
+          dayaAktifWatt: analysis.dayaAktifWatt,
+          inDenominatorExpr: analysis.inDenominatorExpr,
+          inDenominatorVal: analysis.inDenominatorVal,
+          arusNominal: analysis.arusNominal,
+          khaHitung: analysis.khaHitung,
+          khaKabel: analysis.khaKabel,
+          khaConclusion: analysis.khaConclusion,
+          ratingCbHitung: analysis.ratingCbHitung,
+          kapasitasProteksi: analysis.kapasitasProteksi,
+          proteksiConclusion: analysis.proteksiConclusion,
+          arusR: analysis.arusR,
+          arusS: analysis.arusS,
+          arusT: analysis.arusT,
+          arusTotal: analysis.arusTotal,
+          arusRataRata: analysis.arusRataRata,
+          rasioA: analysis.rasioA,
+          rasioB: analysis.rasioB,
+          rasioC: analysis.rasioC,
+          devA: analysis.devA,
+          devB: analysis.devB,
+          devC: analysis.devC,
+          devTotal: analysis.devTotal,
+          unbalancePercent: analysis.unbalancePercent,
+          unbalanceConclusion: analysis.unbalanceConclusion,
+        },
+        checklistData: {
+          configVersion: '2.0.0',
+          checklistSections: checklistBuilt.checklistSections,
+          components: checklistBuilt.componentsForDb,
+          overallResult: allSafe ? 'LAIK' : 'PERLU_PERBAIKAN',
+        },
+        formulaResults: calcResult,
+        aiNarrative: {
+          sections: {
+            visualSummary: visualSummary || '',
+            testingSummary: testingSummary || '',
+            conclusion: conclusion || '',
+            recommendations: recommendations || '',
+            closingNote: closingNote || '',
+            executiveSummary: visualSummary || '',
+            testResultsNarrative: testingSummary || '',
+          },
+        },
+        photoDocumentation: {
+          photos: savedGrid,
+          jointPhoto: jointItem?.dataUrl || '',
+          ...buildPhotoSelectionMeta(photos),
+        },
+        bapAttachments: bapAttachments.map((att) => ({
+          image: att.dataUrl,
+          sourceFileName: att.sourceFileName,
+          pageNumber: att.pageNumber,
+        })),
+        extraAttachments: extraAttachments.map((att) => ({
+          image: att.dataUrl,
+          sourceFileName: att.sourceFileName,
+          pageNumber: att.pageNumber,
+        })),
+        updatedAt: nowIso,
+      };
+
+      if (savedReportId) {
+        await db.reports.put({ ...draftPayload, id: savedReportId });
+      } else {
+        const newId = await db.reports.add(draftPayload);
+        setSavedReportId(Number(newId));
+      }
+      const timeLabel = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+      setLastSavedAt(timeLabel);
+      showNotice('success', `Draf laporan IL tersimpan (${timeLabel}).`);
+    } catch (err: any) {
+      showNotice('error', `Gagal menyimpan draf: ${err.message}`);
+    } finally {
+      setDraftSaving(false);
+    }
+  };
+
   // --- EXPORT WORD / PDF ---
   const handleExport = async (format: 'docx' | 'pdf') => {
     if (!reportNumber.trim()) {
-      alert('Mohon isi Nomor Laporan terlebih dahulu di Langkah 1 (ketik manual atau tekan Auto Nomor).');
+      showNotice('error', 'Mohon isi Nomor Laporan terlebih dahulu di Langkah 1 (ketik manual atau tekan Format / Auto Nomor).');
       setStep(1);
       return;
     }
@@ -872,12 +1296,14 @@ export function IlReportWizard({
       });
 
       const gridSelected = getOrderedDocPhotos(photos);
-      const compressedGrid: Array<{ caption: string; dataUrl: string }> = [];
+      const compressedGrid: Array<{ sourceId: string; fileName?: string; caption: string; dataUrl: string }> = [];
       for (const p of gridSelected) {
         try {
           const rawUrl = await resolveDocPhotoDataUrl(p, apiBase);
           if (rawUrl) {
             compressedGrid.push({
+              sourceId: p.id,
+              fileName: p.fileName,
               caption: p.caption || '',
               dataUrl: await ImageCompressor.compress(rawUrl, 900, 0.78),
             });
@@ -1003,11 +1429,12 @@ export function IlReportWizard({
       };
 
       let localId: number;
-      if (reportId) {
-        await db.reports.put({ ...reportPayload, id: reportId });
-        localId = reportId;
+      if (savedReportId) {
+        await db.reports.put({ ...reportPayload, id: savedReportId });
+        localId = savedReportId;
       } else {
-        localId = await db.reports.add(reportPayload);
+        localId = Number(await db.reports.add(reportPayload));
+        setSavedReportId(localId);
       }
 
       const requestBody = { reportId: localId, reportData: reportPayload };
@@ -1195,82 +1622,135 @@ export function IlReportWizard({
     extraAttachments,
   ]);
 
+  const handleSafeClose = () => {
+    if (lastSavedAt || exportResult) {
+      onClose();
+      return;
+    }
+    if (confirm('Tutup wizard laporan Instalasi Listrik? Klik "Simpan Draf" dulu bila ingin menyimpan isian Anda.')) {
+      onClose();
+    }
+  };
+
+  const stepStatus = useMemo(() => {
+    const s1Done = Boolean(reportNumber.trim() && String(formData.companyName || '').trim() && String(formData.lokasiPanel || '').trim());
+    const s2Done = Boolean(Number(formData.dayaTerpasangKva || 0) > 0 && analysis.khaKabelNum > 0);
+    const s3Done = Boolean((visualSummary || testingSummary) && (getOrderedDocPhotos(photos).length > 0 || photos.length === 0));
+    return { 1: s1Done, 2: s2Done, 3: s3Done, 4: Boolean(exportResult) };
+  }, [reportNumber, formData.companyName, formData.lokasiPanel, formData.dayaTerpasangKva, analysis.khaKabelNum, visualSummary, testingSummary, photos, exportResult]);
+
   const stickyHeaderNode = (
     <div>
-      <div className="flex items-center justify-between gap-2 mb-2.5">
+      <div className="flex items-center justify-between gap-2 mb-2">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[10px] font-extrabold">
+          <div className="flex items-center gap-1.5">
+            <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[10px] font-extrabold shrink-0">
               IL
             </span>
+            {selectedInspection?.isInstant && (
+              <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[9.5px] font-extrabold shrink-0">
+                ⚡ Instan
+              </span>
+            )}
             <h2 className="text-sm font-extrabold text-gray-900 truncate">
               {formData.companyName || 'Laporan Instalasi Listrik'}
             </h2>
           </div>
-          {onChangeSource && (
-            <button
-              type="button"
-              onClick={() => {
-                if (confirm('Ganti sesi inspeksi? Isian yang belum diekspor pada form ini akan di-reset.')) {
-                  onChangeSource();
-                }
-              }}
-              className="text-[11px] font-semibold text-emerald-600 hover:underline"
-            >
-              ↻ Ganti Sesi Inspeksi
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 mt-0.5">
+            {onChangeSource && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (confirm('Ganti sumber inspeksi? Simpan draf dulu bila perlu.')) {
+                    onChangeSource();
+                  }
+                }}
+                className="text-[11px] font-semibold text-emerald-600 hover:underline"
+              >
+                ↻ Ganti Sumber
+              </button>
+            )}
+            {lastSavedAt && (
+              <span className="text-[10px] font-bold text-emerald-700">✓ Draf {lastSavedAt}</span>
+            )}
+          </div>
         </div>
-        <button
-          type="button"
-          onClick={() => {
-            if (confirm('Tutup wizard laporan Instalasi Listrik? Perubahan yang belum disimpan akan hilang.')) {
-              onClose();
-            }
-          }}
-          className="px-3 py-1.5 rounded-lg bg-gray-100 text-gray-600 text-xs font-bold hover:bg-gray-200"
-        >
-          Tutup
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleSaveDraft}
+            disabled={draftSaving}
+            className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
+          >
+            {draftSaving ? '⏳' : '💾'} Draf
+          </button>
+          <button
+            type="button"
+            onClick={handleSafeClose}
+            className="hidden sm:inline-flex px-3 py-1.5 rounded-lg bg-gray-100 text-gray-600 text-xs font-bold hover:bg-gray-200"
+          >
+            Tutup
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-4 gap-1.5">
         {[
-          { id: 1, label: '1. Data Umum' },
-          { id: 2, label: '2. Analisis & Cek' },
-          { id: 3, label: '3. Narasi & Foto' },
-          { id: 4, label: '4. Ekspor' },
-        ].map((s) => (
-          <button
-            key={s.id}
-            type="button"
-            onClick={() => setStep(s.id as 1 | 2 | 3 | 4)}
-            className={`py-1.5 px-1 rounded-lg text-[11px] font-bold transition-all truncate ${
-              step === s.id
-                ? 'bg-emerald-600 text-white shadow-sm'
-                : step > s.id
-                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                : 'bg-gray-100 text-gray-500'
-            }`}
-          >
-            {s.label}
-          </button>
-        ))}
+          { id: 1 as const, label: '1. Data Umum' },
+          { id: 2 as const, label: '2. Analisis & Cek' },
+          { id: 3 as const, label: '3. Narasi & Foto' },
+          { id: 4 as const, label: '4. Ekspor' },
+        ].map((s) => {
+          const isDone = stepStatus[s.id];
+          return (
+            <button
+              key={s.id}
+              type="button"
+              onClick={() => setStep(s.id)}
+              className={`py-1.5 px-1.5 rounded-lg text-[11px] font-bold transition-all truncate flex items-center justify-center gap-1 ${
+                step === s.id
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : isDone
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-gray-100 text-gray-500'
+              }`}
+            >
+              {isDone && step !== s.id && <span className="text-[9px]">✓</span>}
+              <span className="truncate">{s.label}</span>
+            </button>
+          );
+        })}
       </div>
     </div>
   );
 
   const bottomNavNode = (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex items-center justify-between gap-2">
+      {step === 1 ? (
+        <button
+          type="button"
+          onClick={handleSafeClose}
+          className="px-3.5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold"
+        >
+          ✕ Tutup
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s))}
+          className="px-3.5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold"
+        >
+          ← Sebelumnya
+        </button>
+      )}
       <button
         type="button"
-        disabled={step === 1}
-        onClick={() => setStep((s) => (s > 1 ? ((s - 1) as 1 | 2 | 3 | 4) : s))}
-        className="px-4 py-2.5 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold disabled:opacity-40"
+        onClick={handleSaveDraft}
+        disabled={draftSaving}
+        className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-50 disabled:opacity-50"
       >
-        ← Sebelumnya
+        {draftSaving ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
       </button>
-      <span className="text-[11px] font-bold text-gray-400">Langkah {step} / 4</span>
       {step < 4 ? (
         <button
           type="button"
@@ -1299,9 +1779,31 @@ export function IlReportWizard({
         stickyHeader={stickyHeaderNode}
         bottomNav={bottomNavNode}
       >
+        {uiNotice && (
+          <div
+            className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 ${
+              uiNotice.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : uiNotice.type === 'error'
+                ? 'bg-red-50 border-red-200 text-red-700'
+                : 'bg-blue-50 border-blue-200 text-blue-800'
+            }`}
+          >
+            <span>
+              {uiNotice.type === 'success' ? '✅ ' : uiNotice.type === 'error' ? '⚠️ ' : 'ℹ️ '}
+              {uiNotice.text}
+            </span>
+            <button type="button" onClick={() => setUiNotice(null)} className="text-xs opacity-60 hover:opacity-100 px-1">
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* ================= STEP 1: IDENTITAS & 12 DATA UMUM ================= */}
         {step === 1 && (
           <div className="space-y-4">
+            <TechnicalSymbolBar compact />
+
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <h3 className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
                 Identitas Laporan & Ahli K3 Bidang Listrik
@@ -1311,14 +1813,24 @@ export function IlReportWizard({
                 <label className="block text-[11px] font-bold text-gray-600 mb-1">
                   Nomor Laporan Resmi *
                 </label>
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-1.5">
                   <input
                     type="text"
                     value={reportNumber}
                     onChange={(e) => setReportNumber(e.target.value)}
                     placeholder="Contoh: 117 / ARP / IL / XI / 2026"
-                    className="flex-1 px-3 py-2.5 text-xs font-mono bg-gray-50 border border-gray-200 rounded-xl focus:outline-none focus:border-emerald-500"
+                    className={`flex-1 min-w-[180px] px-3 py-2.5 text-xs font-mono bg-gray-50 border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                      !reportNumber.trim() ? 'border-amber-300' : 'border-gray-200'
+                    }`}
                   />
+                  <button
+                    type="button"
+                    onClick={handleLocalFormatNumber}
+                    title="Susun nomor laporan otomatis dari arsip lokal"
+                    className="px-2.5 py-2 rounded-xl bg-gray-100 border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-200 shrink-0"
+                  >
+                    ⚡ Format
+                  </button>
                   <button
                     type="button"
                     onClick={handleAutoNumber}
@@ -1371,7 +1883,10 @@ export function IlReportWizard({
                 </div>
                 <select
                   value={selectedInspectorId}
-                  onChange={(e) => setSelectedInspectorId(e.target.value)}
+                  onChange={(e) => {
+                    setSelectedInspectorId(e.target.value);
+                    saveLastInspectorId(e.target.value);
+                  }}
                   className="w-full px-3 py-2.5 text-xs bg-gray-50 border border-gray-200 rounded-xl font-semibold"
                 >
                   {inspectors.length === 0 ? (
@@ -1395,29 +1910,97 @@ export function IlReportWizard({
               </div>
             </div>
 
-            {/* Accordion 1: Pemilik & Lokasi Panel (Data Umum 1, 2, 3, 12) */}
+            {/* Kontrol Buka/Lipat Semua Bagian */}
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-extrabold text-gray-600 uppercase tracking-wider">
+                12 Data Umum Instalasi Listrik
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  const allOpen =
+                    openSections.umum_identitas && openSections.umum_daya && openSections.umum_listrik;
+                  setOpenSections({
+                    umum_identitas: !allOpen,
+                    umum_daya: !allOpen,
+                    umum_listrik: !allOpen,
+                  });
+                }}
+                className="text-[11px] font-bold text-emerald-700 hover:underline"
+              >
+                {openSections.umum_identitas && openSections.umum_daya && openSections.umum_listrik
+                  ? '▲ Lipat Semua'
+                  : '▼ Buka Semua Bagian'}
+              </button>
+            </div>
+
+            {/* Section 1: Pemilik & Lokasi Panel */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'umum_identitas' ? 'umum_daya' : 'umum_identitas')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, umum_identitas: !s.umum_identitas }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  1. Pemilik, Instalatir & Lokasi Panel (4 Item)
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'umum_identitas' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    1. Pemilik, Instalatir &amp; Lokasi Panel
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sectionCompletion.umum_identitas.filled >= 3
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {sectionCompletion.umum_identitas.filled}/{sectionCompletion.umum_identitas.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.umum_identitas ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'umum_identitas' && (
+              {openSections.umum_identitas && (
                 <div className="p-4 space-y-3">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-[11px] font-bold text-gray-600 mb-1">1. Pemilik (Nama Perusahaan) *</label>
+                    <div className="relative">
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        1. Pemilik (Nama Perusahaan) * <span className="text-[10px] font-normal text-emerald-600">(Auto-Fill PT)</span>
+                      </label>
                       <input
                         type="text"
                         value={formData.companyName}
-                        onChange={(e) => handleFieldChange('companyName', e.target.value)}
-                        className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                        onFocus={() => setShowClientSuggest(true)}
+                        onBlur={() => setTimeout(() => setShowClientSuggest(false), 180)}
+                        onChange={(e) => {
+                          handleFieldChange('companyName', e.target.value);
+                          setShowClientSuggest(true);
+                        }}
+                        placeholder="Ketik nama PT untuk saran auto-fill..."
+                        className={`w-full px-3 py-2 text-xs bg-gray-50 border rounded-xl focus:outline-none focus:border-emerald-500 ${
+                          !String(formData.companyName || '').trim() ? 'border-amber-300' : 'border-gray-200'
+                        }`}
                       />
+                      {showClientSuggest && filteredClientSuggestions.length > 0 && (
+                        <div className="absolute left-0 right-0 top-full mt-1 z-30 bg-white border border-gray-200 rounded-xl shadow-lg max-h-48 overflow-y-auto divide-y divide-gray-100">
+                          {filteredClientSuggestions.map((c) => (
+                            <button
+                              key={c.name}
+                              type="button"
+                              onMouseDown={(e) => e.preventDefault()}
+                              onClick={() => handleSelectClientAutoFill(c)}
+                              className="w-full px-3 py-2 text-left hover:bg-emerald-50 transition-colors"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-bold text-gray-900 truncate">{c.name}</span>
+                                {c.lastIlReport && (
+                                  <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 shrink-0">
+                                    Ada IL
+                                  </span>
+                                )}
+                              </div>
+                              {c.address && <p className="text-[10px] text-gray-500 truncate mt-0.5">{c.address}</p>}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">2. Alamat</label>
@@ -1429,6 +2012,27 @@ export function IlReportWizard({
                       />
                     </div>
                   </div>
+
+                  {matchedPrevIl && (
+                    <div className="p-2.5 rounded-xl bg-blue-50 border border-blue-200 flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-extrabold text-blue-900">
+                          ✨ Ditemukan riwayat laporan IL sebelumnya untuk perusahaan ini
+                        </p>
+                        <p className="text-[10px] text-blue-700 truncate">
+                          No: {matchedPrevIl.reportNumber || '-'} • Panel: {matchedPrevIl.technicalData?.lokasiPanel || '-'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleApplyPreviousIlData(matchedPrevIl)}
+                        className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold shrink-0"
+                      >
+                        ⚡ Salin Spesifikasi Panel &amp; Daya
+                      </button>
+                    </div>
+                  )}
+
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">3. Instalatir Pemasang</label>
@@ -1441,13 +2045,29 @@ export function IlReportWizard({
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-bold text-gray-600 mb-1">12. Lokasi Panel (LVMDP / SDP) *</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-[11px] font-bold text-gray-600">12. Lokasi Panel *</label>
+                        <div className="flex gap-1">
+                          {['Ruang Panel LVMDP', 'Panel MDP Lt. 1', 'Panel SDP'].map((loc) => (
+                            <button
+                              key={loc}
+                              type="button"
+                              onClick={() => handleFieldChange('lokasiPanel', loc)}
+                              className="px-1.5 py-0.5 rounded bg-gray-100 hover:bg-emerald-100 text-[9.5px] font-bold text-gray-600"
+                            >
+                              {loc.replace('Ruang Panel ', '')}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                       <input
                         type="text"
                         value={formData.lokasiPanel}
                         onChange={(e) => handleFieldChange('lokasiPanel', e.target.value)}
                         placeholder="Ruang Panel LVMDP / Lantai 1"
-                        className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
+                        className={`w-full px-3 py-2 text-xs bg-gray-50 border rounded-xl ${
+                          !String(formData.lokasiPanel || '').trim() ? 'border-amber-300' : 'border-gray-200'
+                        }`}
                       />
                     </div>
                   </div>
@@ -1455,19 +2075,30 @@ export function IlReportWizard({
               )}
             </div>
 
-            {/* Accordion 2: Sumber & Daya (Data Umum 4, 5, 6, 7) */}
+            {/* Section 2: Sumber & Daya */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'umum_daya' ? 'umum_listrik' : 'umum_daya')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, umum_daya: !s.umum_daya }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  2. Sumber Tegangan & Distribusi Daya (4 Item)
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'umum_daya' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    2. Sumber Tegangan &amp; Distribusi Daya
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      sectionCompletion.umum_daya.filled >= 2
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-800'
+                    }`}
+                  >
+                    {sectionCompletion.umum_daya.filled}/{sectionCompletion.umum_daya.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.umum_daya ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'umum_daya' && (
+              {openSections.umum_daya && (
                 <div className="p-4 space-y-3">
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">4. Sumber Tegangan</label>
@@ -1494,6 +2125,33 @@ export function IlReportWizard({
                       className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl"
                     />
                   </div>
+
+                  {/* Quick-Fill Daya PLN Standar (Otomatis sinkron ke Daya Terpasang & In!) */}
+                  <div>
+                    <label className="block text-[10px] font-bold text-emerald-700 mb-1">
+                      ⚡ Quick-Fill Daya PLN Standar (Otomatis hitung In, KHA &amp; CB):
+                    </label>
+                    <div className="flex flex-wrap gap-1">
+                      {PLN_KVA_PRESETS.map((kva) => (
+                        <button
+                          key={kva}
+                          type="button"
+                          onClick={() => {
+                            handleFieldChange('sumberDayaListrik', `${kva} kVA`);
+                            handleFieldChange('dayaTerpasangKva', kva);
+                          }}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                            String(formData.dayaTerpasangKva) === kva
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : 'bg-gray-50 text-gray-600 border-gray-200 hover:border-emerald-400'
+                          }`}
+                        >
+                          {kva} kVA
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
                       <label className="block text-[11px] font-bold text-gray-600 mb-1">5. Sumber Daya Listrik</label>
@@ -1530,19 +2188,24 @@ export function IlReportWizard({
               )}
             </div>
 
-            {/* Accordion 3: Spesifikasi Kelistrikan (Data Umum 8, 9, 10, 11) */}
+            {/* Section 3: Spesifikasi Kelistrikan */}
             <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
               <button
                 type="button"
-                onClick={() => setOpenAccordion(openAccordion === 'umum_listrik' ? 'umum_identitas' : 'umum_listrik')}
-                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 text-left"
+                onClick={() => setOpenSections((s) => ({ ...s, umum_listrik: !s.umum_listrik }))}
+                className="w-full px-4 py-3 flex items-center justify-between bg-gray-50 hover:bg-gray-100 text-left transition-colors"
               >
-                <span className="text-xs font-extrabold text-gray-800">
-                  3. Phasa, Frekuensi, Jenis Arus & Tegangan Kerja (4 Item)
-                </span>
-                <span className="text-xs text-gray-500">{openAccordion === 'umum_listrik' ? '▲' : '▼'}</span>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-extrabold text-gray-800">
+                    3. Phasa, Frekuensi, Jenis Arus &amp; Tegangan Kerja
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">
+                    {sectionCompletion.umum_listrik.filled}/{sectionCompletion.umum_listrik.total}
+                  </span>
+                </div>
+                <span className="text-xs text-gray-500">{openSections.umum_listrik ? '▲' : '▼'}</span>
               </button>
-              {openAccordion === 'umum_listrik' && (
+              {openSections.umum_listrik && (
                 <div className="p-4 space-y-3">
                   <div>
                     <label className="block text-[11px] font-bold text-gray-600 mb-1">8. Jumlah Phasa</label>
@@ -1649,6 +2312,8 @@ export function IlReportWizard({
         {/* ================= STEP 2: ANALISIS PUIL 2011, PENGUKURAN & CHECKLIST ================= */}
         {step === 2 && (
           <div className="space-y-4">
+            <TechnicalSymbolBar compact />
+
             {/* A. Kalkulator Arus Nominal & KHA Kabel Utama */}
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1749,14 +2414,28 @@ export function IlReportWizard({
                     </select>
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-[10px] font-bold text-gray-600 mb-1">Ukuran Kabel (Teks Laporan)</label>
-                    <input
-                      type="text"
-                      value={formData.ukuranKabel}
-                      onChange={(e) => handleFieldChange('ukuranKabel', e.target.value)}
-                      placeholder="4 x (1 x 10) mm2"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg"
-                    />
+                    <label className="block text-[10px] font-bold text-gray-600 mb-1">
+                      Ukuran Kabel (Teks Laporan — otomatis sinkron saat ganti penampang)
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={formData.ukuranKabel}
+                        onChange={(e) => handleFieldChange('ukuranKabel', e.target.value)}
+                        placeholder="4 × (1 × 10) mm²"
+                        className="flex-1 min-w-0 px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        title="Tambahkan satuan mm²"
+                        onClick={() =>
+                          handleFieldChange('ukuranKabel', appendUnitIfMissing(formData.ukuranKabel, 'mm²'))
+                        }
+                        className="px-2 py-1.5 rounded-lg bg-gray-100 hover:bg-emerald-100 border border-gray-200 text-[10.5px] font-bold text-gray-700 shrink-0"
+                      >
+                        mm²
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -1856,9 +2535,46 @@ export function IlReportWizard({
                       type="number"
                       value={formData.kapasitasProteksi}
                       onChange={(e) => handleFieldChange('kapasitasProteksi', e.target.value)}
-                      placeholder="Contoh: 200"
+                      placeholder={recommendedCbRating ? `Rekomendasi ≥ ${recommendedCbRating} A` : 'Contoh: 200'}
                       className="w-full px-2.5 py-2 text-xs font-bold bg-white border border-gray-200 rounded-lg"
                     />
+                  </div>
+                </div>
+                {/* Quick-Fill Rating CB Standar dengan highlight rekomendasi ACC */}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-gray-500">Quick-Fill Rating CB Standar (A):</span>
+                    {recommendedCbRating && (
+                      <button
+                        type="button"
+                        onClick={() => handleFieldChange('kapasitasProteksi', recommendedCbRating)}
+                        className="text-[10px] font-extrabold text-emerald-700 hover:underline"
+                      >
+                        ⚡ Pakai Rekomendasi ({recommendedCbRating} A)
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[32, 50, 63, 100, 125, 160, 200, 250, 315, 400, 630, 800, 1000, 1250, 1600].map((amp) => {
+                      const isRec = recommendedCbRating === amp;
+                      const isSelected = Number(formData.kapasitasProteksi) === amp;
+                      return (
+                        <button
+                          key={amp}
+                          type="button"
+                          onClick={() => handleFieldChange('kapasitasProteksi', amp)}
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition-all ${
+                            isSelected
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : isRec
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-400 ring-1 ring-emerald-300'
+                              : 'bg-white text-gray-600 border-gray-200 hover:border-emerald-300'
+                          }`}
+                        >
+                          {amp}A{isRec ? ' ★' : ''}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
                 <p className={`text-[10px] font-semibold ${analysis.proteksiPass ? 'text-emerald-700' : 'text-red-600'}`}>
@@ -1878,15 +2594,13 @@ export function IlReportWizard({
                     Hasil otomatis masuk ke tabel Analisis Unbalance & Checklist Pengujian (No. 5).
                   </p>
                 </div>
-                {photos.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setShowOcrModal(true)}
-                    className="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold hover:bg-indigo-100"
-                  >
-                    📷 OCR Clamp / Thermograf
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setShowOcrModal(true)}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 text-[11px] font-bold hover:bg-indigo-100 shrink-0"
+                >
+                  📷 OCR Clamp / Thermograf (AI)
+                </button>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
@@ -1982,23 +2696,83 @@ export function IlReportWizard({
             </div>
 
             {/* C. Checklist 5 Kategori Resmi Disnaker */}
-            <div className="flex items-center justify-between px-1">
-              <p className="text-xs font-extrabold text-gray-700 uppercase">Checklist Pemeriksaan & Pengujian (5 Bagian)</p>
-              <button
-                type="button"
-                onClick={() => setEditedTestingRows({})}
-                className="text-[11px] font-bold text-emerald-600 hover:underline"
-              >
-                ↻ Sinkron Ulang Pengujian
-              </button>
+            <div className="bg-white rounded-2xl border border-gray-200 p-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-xs font-extrabold text-gray-800 uppercase">Checklist (5 Bagian)</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                    checklistFaults.length > 0
+                      ? 'bg-red-50 text-red-700 border-red-200'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}
+                >
+                  {checklistFaults.length > 0 ? `⚠️ ${checklistFaults.length} Temuan` : '✓ Semua Baik/Sesuai'}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setChecklistOnlyFaults((v) => !v)}
+                  className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border ${
+                    checklistOnlyFaults
+                      ? 'bg-red-600 text-white border-red-600'
+                      : 'bg-gray-50 text-gray-700 border-gray-200 hover:bg-gray-100'
+                  }`}
+                >
+                  {checklistOnlyFaults ? '✕ Hanya Temuan' : 'Filter Temuan'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSetAllCategoriesGood}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-100 text-emerald-800 text-[10.5px] font-extrabold hover:bg-emerald-200"
+                >
+                  ✓ Semua Baik/Sesuai
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditedTestingRows({});
+                    showNotice('info', 'Baris pengujian (Bagian 5) disinkronkan ulang dari hasil ukur.');
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-gray-100 text-gray-700 text-[10.5px] font-bold hover:bg-gray-200"
+                >
+                  ↻ Sinkron Pengujian
+                </button>
+              </div>
             </div>
 
             {config?.checklists.categories.map((cat) => {
               const isTestingCat = cat.categoryId === 'pengujian';
+              const allItems = cat.components.flatMap((comp) => comp.items);
+              const visibleItems = checklistOnlyFaults && !isTestingCat
+                ? allItems.filter((it) => isChecklistItemFaulty(it.itemId, checklistResults[it.itemId] ?? ''))
+                : checklistOnlyFaults && isTestingCat
+                ? []
+                : allItems;
+              if (checklistOnlyFaults && visibleItems.length === 0) return null;
+              const catFaultCount = isTestingCat
+                ? 0
+                : allItems.filter((it) => isChecklistItemFaulty(it.itemId, checklistResults[it.itemId] ?? '')).length;
+              const isCollapsed = Boolean(collapsedCats[cat.categoryId]);
+
               return (
                 <div key={cat.categoryId} className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
                   <div className="px-4 py-2.5 bg-gray-50 border-b border-gray-200 flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold text-gray-800">{cat.categoryName}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedCats((prev) => ({ ...prev, [cat.categoryId]: !prev[cat.categoryId] }))
+                      }
+                      className="flex items-center gap-2 text-left min-w-0 flex-1"
+                    >
+                      <span className="text-[10px] text-gray-400">{isCollapsed ? '▶' : '▼'}</span>
+                      <span className="text-xs font-extrabold text-gray-800 truncate">{cat.categoryName}</span>
+                      {catFaultCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 text-[9.5px] font-extrabold shrink-0">
+                          {catFaultCount} temuan
+                        </span>
+                      )}
+                    </button>
                     {!isTestingCat && (
                       <button
                         type="button"
@@ -2009,9 +2783,9 @@ export function IlReportWizard({
                       </button>
                     )}
                   </div>
-                  <div className="divide-y divide-gray-100">
-                    {cat.components.flatMap((comp) =>
-                      comp.items.map((item) => {
+                  {!isCollapsed && (
+                    <div className="divide-y divide-gray-100">
+                      {visibleItems.map((item) => {
                         const val = checklistResults[item.itemId] ?? '-';
                         return (
                           <div key={item.itemId} className="p-3 space-y-2">
@@ -2054,7 +2828,7 @@ export function IlReportWizard({
                               type="text"
                               value={val}
                               onChange={(e) => {
-                                const v = e.target.value;
+                                const v = formatTechnicalSymbolsLive(e.target.value);
                                 if (isTestingCat) {
                                   setEditedTestingRows((prev) => ({ ...prev, [item.itemId]: true }));
                                 }
@@ -2065,9 +2839,9 @@ export function IlReportWizard({
                             />
                           </div>
                         );
-                      })
-                    )}
-                  </div>
+                      })}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -2077,6 +2851,32 @@ export function IlReportWizard({
         {/* ================= STEP 3: NARASI, FOTO & LAMPIRAN ================= */}
         {step === 3 && (
           <div className="space-y-4">
+            <TechnicalSymbolBar compact />
+
+            {isNarrativeStale && (
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-amber-900">
+                  🔄 Data analisis PUIL / pengukuran / checklist baru diubah. Perbarui narasi agar tetap sinkron.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const def = buildDefaultNarratives();
+                    setVisualSummary(def.visualText);
+                    setTestingSummary(def.testingText);
+                    setConclusion(def.concText);
+                    setRecommendations(def.recText);
+                    if (!closingNote) setClosingNote(def.noteText);
+                    setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+                    showNotice('success', 'Narasi baku diperbarui sesuai analisis PUIL terbaru.');
+                  }}
+                  className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold shrink-0"
+                >
+                  ↻ Perbarui Narasi Baku
+                </button>
+              </div>
+            )}
+
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
@@ -2092,6 +2892,8 @@ export function IlReportWizard({
                       setConclusion(def.concText);
                       setRecommendations(def.recText);
                       setClosingNote(def.noteText);
+                      setNarrativeSyncedSnapshot(currentNarrativeDataSnapshot);
+                      showNotice('info', 'Narasi dikembalikan ke template baku terbaru.');
                     }}
                     className="px-2.5 py-1.5 rounded-lg bg-gray-100 text-gray-700 text-[11px] font-bold"
                   >
@@ -2103,7 +2905,7 @@ export function IlReportWizard({
                     disabled={aiNarrativeLoading}
                     className="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-[11px] font-bold hover:bg-indigo-700 disabled:opacity-50"
                   >
-                    {aiNarrativeLoading ? 'Memoles...' : '✨ Poles Narasi AI'}
+                    {aiNarrativeLoading ? '⏳ Memoles AI...' : '✨ Poles Narasi AI'}
                   </button>
                 </div>
               </div>
@@ -2120,7 +2922,7 @@ export function IlReportWizard({
                   <textarea
                     rows={sec.rows}
                     value={sec.val}
-                    onChange={(e) => sec.set(e.target.value)}
+                    onChange={(e) => sec.set(formatTechnicalSymbolsLive(e.target.value))}
                     className="w-full px-3 py-2 text-xs bg-gray-50 border border-gray-200 rounded-xl leading-relaxed"
                   />
                 </div>
@@ -2364,19 +3166,19 @@ export function IlReportWizard({
         )}
       </ReportWorkspaceLayout>
 
-      {/* Modal Pilih Foto untuk AI Vision OCR */}
+      {/* Modal Pilih / Upload Foto untuk AI Vision OCR */}
       {showOcrModal && (
         <div
           className="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4"
           onClick={() => setShowOcrModal(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-lg w-full p-4 space-y-3 max-h-[80vh] overflow-y-auto shadow-xl"
+            className="bg-white text-gray-900 rounded-2xl max-w-lg w-full p-4 space-y-3 max-h-[82vh] overflow-y-auto shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
               <h4 className="text-xs font-extrabold text-gray-800">
-                Pilih Foto Layar Clamp Meter / Thermograf / Earth Tester
+                Baca Layar Clamp Meter / Thermograf / Earth Tester (AI OCR)
               </h4>
               <button
                 type="button"
@@ -2386,50 +3188,109 @@ export function IlReportWizard({
                 ✕
               </button>
             </div>
+
+            <input
+              ref={ocrFileInputRef}
+              type="file"
+              accept="image/*,.heic,.heif"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (file) handleOcrDirectFile(file);
+              }}
+            />
+
             {ocrLoading ? (
               <p className="text-xs text-center py-8 font-bold text-indigo-600">
-                ⏳ Membaca layar alat ukur dengan Gemini Vision...
+                ⏳ Membaca layar alat ukur dengan Gemini AI...
               </p>
             ) : (
-              <div className="grid grid-cols-2 gap-2">
-                {photos.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => handleRunOcrOnPhoto(p)}
-                    className="border border-gray-200 rounded-xl overflow-hidden hover:border-indigo-500 text-left"
-                  >
-                    <img
-                      src={p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '')}
-                      alt={p.caption}
-                      onError={(e) => {
-                        e.currentTarget.style.opacity = '0.25';
-                      }}
-                      className="w-full h-28 object-cover bg-gray-100"
-                    />
-                    <p className="p-1.5 text-[10px] font-semibold text-gray-600 truncate">{p.caption}</p>
-                  </button>
-                ))}
+              <div className="space-y-3">
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => ocrFileInputRef.current?.click()}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const file = e.dataTransfer?.files?.[0];
+                    if (file) handleOcrDirectFile(file);
+                  }}
+                  className="p-4 rounded-xl border-2 border-dashed border-indigo-300 bg-indigo-50/50 hover:bg-indigo-50 text-center cursor-pointer transition-colors"
+                >
+                  <p className="text-xs font-extrabold text-indigo-800">
+                    📤 Upload atau Drag &amp; Drop Foto Alat Ukur
+                  </p>
+                  <p className="text-[10.5px] text-indigo-600 mt-0.5">
+                    Otomatis dibaca AI (Arus R/S/T, Suhu °C, Grounding) &amp; masuk galeri laporan
+                  </p>
+                </div>
+
+                {photos.length > 0 && (
+                  <>
+                    <p className="text-[11px] font-bold text-gray-500">
+                      Atau pilih dari foto yang sudah ada ({photos.length}):
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {photos.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => handleRunOcrOnPhoto(p)}
+                          className="border border-gray-200 rounded-xl overflow-hidden hover:border-indigo-500 text-left"
+                        >
+                          <img
+                            src={p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '')}
+                            alt={p.caption}
+                            onError={(e) => {
+                              e.currentTarget.style.opacity = '0.25';
+                            }}
+                            className="w-full h-28 object-cover bg-gray-100"
+                          />
+                          <p className="p-1.5 text-[10px] font-semibold text-gray-600 truncate">{p.caption}</p>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             )}
+
+            <button
+              type="button"
+              onClick={() => setShowOcrModal(false)}
+              className="w-full py-2 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold hover:bg-gray-200"
+            >
+              ✕ Tutup
+            </button>
           </div>
         </div>
       )}
 
-      {/* Modal Referensi Tabel 2.5 PUIL 2011 */}
+      {/* Modal Referensi Tabel 2.5 PUIL 2011 (Bisa Klik Baris untuk Auto-Fill!) */}
       {showPuilTableModal && (
         <div
           className="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4"
           onClick={() => setShowPuilTableModal(false)}
         >
           <div
-            className="bg-white rounded-2xl max-w-xl w-full p-4 space-y-3 max-h-[85vh] overflow-y-auto shadow-xl"
+            className="bg-white text-gray-900 rounded-2xl max-w-xl w-full p-4 space-y-3 max-h-[85vh] overflow-y-auto shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2">
-              <h4 className="text-xs font-extrabold text-gray-800">
-                Tabel 2.5 Daftar KHA Kabel PUIL 2011 Hal. 524
-              </h4>
+              <div>
+                <h4 className="text-xs font-extrabold text-gray-800">
+                  Tabel 2.5 Daftar KHA Kabel PUIL 2011 Hal. 524
+                </h4>
+                <p className="text-[10px] text-emerald-700 font-semibold">
+                  Klik salah satu baris penampang untuk langsung menerapkan ke form
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setShowPuilTableModal(false)}
@@ -2460,7 +3321,14 @@ export function IlReportWizard({
                   {PUIL_2011_KHA_TABLE.map((row) => (
                     <tr
                       key={row.mm2}
-                      className={row.mm2 === String(formData.luasPenampangMm2) ? 'bg-emerald-50 font-bold' : ''}
+                      onClick={() => {
+                        handleFieldChange('luasPenampangMm2', row.mm2);
+                        setShowPuilTableModal(false);
+                        showNotice('info', `Penampang kabel ${row.mm2} mm² & KHA PUIL 2011 diterapkan.`);
+                      }}
+                      className={`cursor-pointer hover:bg-emerald-50/70 transition-colors ${
+                        row.mm2 === String(formData.luasPenampangMm2) ? 'bg-emerald-100/80 font-bold' : ''
+                      }`}
                     >
                       <td className="border border-gray-200 p-1 text-center">{row.mm2}</td>
                       <td className="border border-gray-200 p-1 text-center">{row.intiTunggal.diTanah}</td>
@@ -2474,6 +3342,13 @@ export function IlReportWizard({
                 </tbody>
               </table>
             </div>
+            <button
+              type="button"
+              onClick={() => setShowPuilTableModal(false)}
+              className="w-full py-2 rounded-xl bg-gray-100 text-gray-700 text-xs font-bold hover:bg-gray-200"
+            >
+              ✕ Tutup
+            </button>
           </div>
         </div>
       )}

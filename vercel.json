@@ -1,4 +1,9 @@
 {
+  "functions": {
+    "api/report.ts": {
+      "maxDuration": 60
+    }
+  },
   "headers": [
     {
       "source": "/(sw\\.js|registerSW\\.js|manifest\\.webmanifest|index\\.html)",

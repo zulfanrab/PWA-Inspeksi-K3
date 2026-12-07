@@ -1,5 +1,7 @@
 // src/components/report/DocumentationPhotoPicker.tsx
-import React, { useMemo } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
+import { compressFileToDataUrl, yieldToMain } from '../../utils/photoCompressor';
+import { isHeicFile } from '../../utils/heicConvert';
 
 export interface DocPhotoItemState {
   id: string;
@@ -11,6 +13,8 @@ export interface DocPhotoItemState {
   selectionOrder: number | null;
   /** true = dipilih khusus sebagai Foto Bersama Pihak Perusahaan */
   isJointPhoto: boolean;
+  /** true = diunggah langsung di tahap Narasi & Foto */
+  isUploaded?: boolean;
 }
 
 export interface AiPhotoSuggestionItem {
@@ -19,11 +23,28 @@ export interface AiPhotoSuggestionItem {
   isJointPhoto?: boolean;
 }
 
+function cleanCaptionFromFileName(fileName: string, fallbackIdx: number): string {
+  const noExt = fileName.replace(/\.[^.]+$/, '').trim();
+  const cleaned = noExt.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
+  // Hindari nama acak kamera seperti IMG_20260712_102344 atau WhatsApp Image ...
+  if (
+    !cleaned ||
+    /^(img|dsc|pxl|vid|wa|whatsapp image|photo|screenshot)[\s0-9]*$/i.test(cleaned) ||
+    /^[0-9\s]+$/.test(cleaned)
+  ) {
+    return `Dokumentasi Pemeriksaan ${fallbackIdx}`;
+  }
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
+function isSupportedImageFile(file: File): boolean {
+  if (isHeicFile(file)) return true;
+  if (file.type && file.type.startsWith('image/')) return true;
+  return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(file.name || '');
+}
+
 /**
- * Inisialisasi state foto laporan dari foto inspeksi lapangan.
- * Default untuk laporan baru: SEMUA foto belum dipilih (selectionOrder: null, isJointPhoto: false),
- * sehingga pengguna bebas memilih dari nol secara beruntun (ke-1, ke-2, ke-3, dst.).
- * Jika mengedit laporan tersimpan yang memiliki metadata urutan, pilihan & caption dipulihkan.
+ * Inisialisasi state foto laporan dari foto inspeksi lapangan + foto tambahan tersimpan.
  */
 export function initDocPhotos(sourcePhotos: any[] = [], initialReportData?: any): DocPhotoItemState[] {
   const docMeta = initialReportData?.photoDocumentation;
@@ -35,29 +56,6 @@ export function initDocPhotos(sourcePhotos: any[] = [], initialReportData?: any)
     docMeta?.captionsById && typeof docMeta.captionsById === 'object' ? docMeta.captionsById : {};
   const savedPhotosArr: any[] = Array.isArray(docMeta?.photos) ? docMeta.photos : [];
   const savedJointDataUrl = typeof docMeta?.jointPhoto === 'string' ? docMeta.jointPhoto : '';
-
-  // Jika dibuka di device lain yang belum menyimpan sesi foto lapangan lokal, pulihkan dari photoDocumentation tersimpan
-  if ((!sourcePhotos || sourcePhotos.length === 0) && (savedPhotosArr.length > 0 || savedJointDataUrl)) {
-    const hydrated: DocPhotoItemState[] = savedPhotosArr.map((p: any, idx: number) => ({
-      id: savedOrderIds[idx] || String(p?.sourceId || p?.id || `saved_${idx}`),
-      dataUrl: p?.dataUrl || '',
-      driveFileId: p?.driveFileId,
-      fileName: p?.fileName,
-      caption: p?.caption || `Dokumentasi Pemeriksaan ${idx + 1}`,
-      selectionOrder: idx + 1,
-      isJointPhoto: false,
-    }));
-    if (savedJointDataUrl) {
-      hydrated.push({
-        id: savedJointId || 'saved_joint_photo',
-        dataUrl: savedJointDataUrl,
-        caption: 'Foto Bersama Pihak Perusahaan',
-        selectionOrder: null,
-        isJointPhoto: true,
-      });
-    }
-    return normalizeSequentialOrders(hydrated);
-  }
 
   const items: DocPhotoItemState[] = (sourcePhotos || []).map((p: any, idx: number) => {
     const id = p?.id !== undefined && p?.id !== null && String(p.id) !== '' ? String(p.id) : String(idx);
@@ -84,6 +82,47 @@ export function initDocPhotos(sourcePhotos: any[] = [], initialReportData?: any)
       isJointPhoto: isJoint,
     };
   });
+
+  // Gabungkan foto tambahan yang pernah diunggah langsung di tahap Narasi & Foto
+  // (atau laporan instan tanpa sourcePhotos / laporan yang disync dari perangkat lain)
+  const existingIdSet = new Set<string>();
+  items.forEach((it) => {
+    existingIdSet.add(it.id);
+    if (it.driveFileId) existingIdSet.add(it.driveFileId);
+  });
+
+  savedPhotosArr.forEach((p: any, idx: number) => {
+    const candidateId = String(p?.sourceId || p?.id || savedOrderIds[idx] || `saved_${idx}`);
+    if (existingIdSet.has(candidateId)) return;
+    if (!p?.dataUrl && !p?.driveFileId) return;
+
+    const orderIdx = savedOrderIds.indexOf(candidateId);
+    items.push({
+      id: candidateId,
+      dataUrl: p?.dataUrl || '',
+      driveFileId: p?.driveFileId,
+      fileName: p?.fileName,
+      caption: savedCaptions[candidateId] || p?.caption || `Dokumentasi Pemeriksaan ${items.length + 1}`,
+      selectionOrder: orderIdx >= 0 ? orderIdx + 1 : idx + 1,
+      isJointPhoto: false,
+      isUploaded: true,
+    });
+    existingIdSet.add(candidateId);
+  });
+
+  if (savedJointDataUrl && !items.some((it) => it.isJointPhoto)) {
+    const jId = savedJointId || 'saved_joint_photo';
+    if (!existingIdSet.has(jId)) {
+      items.push({
+        id: jId,
+        dataUrl: savedJointDataUrl,
+        caption: savedCaptions[jId] || 'Foto Bersama Pihak Perusahaan',
+        selectionOrder: null,
+        isJointPhoto: true,
+        isUploaded: true,
+      });
+    }
+  }
 
   return normalizeSequentialOrders(items);
 }
@@ -161,6 +200,43 @@ export function toggleDocPhotoOrder(prev: DocPhotoItemState[], photoId: string):
       : item
   );
   return normalizeSequentialOrders(next);
+}
+
+/** Geser posisi urutan foto dokumentasi ke kiri (-1) atau kanan (+1). */
+export function moveDocPhotoOrder(prev: DocPhotoItemState[], photoId: string, delta: -1 | 1): DocPhotoItemState[] {
+  const ordered = getOrderedDocPhotos(prev);
+  const idx = ordered.findIndex((p) => p.id === photoId);
+  const targetIdx = idx + delta;
+  if (idx < 0 || targetIdx < 0 || targetIdx >= ordered.length) return prev;
+
+  const swapped = [...ordered];
+  const tmp = swapped[idx];
+  swapped[idx] = swapped[targetIdx];
+  swapped[targetIdx] = tmp;
+
+  const rankMap = new Map<string, number>();
+  swapped.forEach((p, i) => rankMap.set(p.id, i + 1));
+
+  return prev.map((item) =>
+    rankMap.has(item.id) ? { ...item, selectionOrder: rankMap.get(item.id)! } : item
+  );
+}
+
+/** Pilih semua foto non-Foto-Bersama secara berurutan. */
+export function selectAllDocPhotosInOrder(prev: DocPhotoItemState[]): DocPhotoItemState[] {
+  const ordered = getOrderedDocPhotos(prev);
+  let nextOrder = ordered.length + 1;
+  return normalizeSequentialOrders(
+    prev.map((item) => {
+      if (item.isJointPhoto || item.selectionOrder !== null) return item;
+      return { ...item, selectionOrder: nextOrder++ };
+    })
+  );
+}
+
+/** Hapus 1 foto dari daftar laporan (tidak menghapus dari sesi inspeksi asli). */
+export function removeDocPhoto(prev: DocPhotoItemState[], photoId: string): DocPhotoItemState[] {
+  return normalizeSequentialOrders(prev.filter((item) => item.id !== photoId));
 }
 
 /** Pilih atau lepas satu foto khusus sebagai Foto Bersama Pihak Perusahaan. */
@@ -255,8 +331,8 @@ interface DocumentationPhotoPickerProps {
 }
 
 /**
- * Pemilih foto dokumentasi bergaya TikTok/Instagram:
- * - Awalnya kosong (belum ada foto terpilih)
+ * Pemilih & Pengunggah Foto Dokumentasi (Drag & Drop + Multi-Upload + Urutan Gaya TikTok/IG + Foto Bersama):
+ * - Bisa langsung drag & drop atau pilih banyak foto (JPG, PNG, WebP, HEIC iPhone) tanpa harus upload dari awal
  * - Ketuk foto satu per satu untuk menetapkan urutan Foto #1, #2, #3, dst.
  * - Pilih 1 foto khusus untuk bagian "Foto Bersama Pihak Perusahaan"
  */
@@ -273,11 +349,178 @@ export function DocumentationPhotoPicker({
   const remainder = orderedPhotos.length % 3;
   const targetTrim = orderedPhotos.length - remainder;
 
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(null);
+  const [uploadFeedback, setUploadFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
   const resolveSrc = (p: DocPhotoItemState) =>
     p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '');
 
+  const ingestImageFiles = async (rawFiles: File[]) => {
+    const validFiles = rawFiles.filter(isSupportedImageFile);
+    if (validFiles.length === 0) {
+      setUploadFeedback({
+        type: 'error',
+        text: 'Format file tidak didukung. Gunakan foto JPG, PNG, WebP, atau HEIC (iPhone).',
+      });
+      return;
+    }
+
+    setUploadFeedback(null);
+    setUploadProgress({ current: 0, total: validFiles.length });
+
+    const newlyProcessed: Array<{ dataUrl: string; fileName: string }> = [];
+    let failedCount = 0;
+
+    for (let i = 0; i < validFiles.length; i++) {
+      const file = validFiles[i];
+      setUploadProgress({ current: i + 1, total: validFiles.length });
+      try {
+        const compressed = await compressFileToDataUrl(file, 1280, 0.8);
+        if (compressed && compressed.includes('base64,')) {
+          newlyProcessed.push({ dataUrl: compressed, fileName: file.name || `Foto_${i + 1}.jpg` });
+        } else {
+          failedCount++;
+        }
+      } catch (err) {
+        console.warn('[DocumentationPhotoPicker] Gagal proses foto:', file.name, err);
+        failedCount++;
+      }
+      await yieldToMain();
+    }
+
+    if (newlyProcessed.length > 0) {
+      onChange((prev) => {
+        let currentMaxOrder = prev.reduce(
+          (max, item) => (!item.isJointPhoto && item.selectionOrder !== null && item.selectionOrder > max ? item.selectionOrder : max),
+          0
+        );
+        const startIdx = prev.length;
+        const addedItems: DocPhotoItemState[] = newlyProcessed.map((entry, idx) => ({
+          id: `upload_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+          dataUrl: entry.dataUrl,
+          fileName: entry.fileName,
+          caption: cleanCaptionFromFileName(entry.fileName, startIdx + idx + 1),
+          selectionOrder: ++currentMaxOrder,
+          isJointPhoto: false,
+          isUploaded: true,
+        }));
+        return normalizeSequentialOrders([...prev, ...addedItems]);
+      });
+
+      setUploadFeedback({
+        type: 'success',
+        text:
+          failedCount > 0
+            ? `${newlyProcessed.length} foto ditambahkan & langsung masuk urutan (${failedCount} file dilewati).`
+            : `${newlyProcessed.length} foto berhasil ditambahkan & otomatis masuk urutan dokumentasi.`,
+      });
+    } else {
+      setUploadFeedback({
+        type: 'error',
+        text: 'Gagal membaca file gambar. Pastikan file tidak rusak.',
+      });
+    }
+
+    setUploadProgress(null);
+  };
+
+  const handleFileInputChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    await ingestImageFiles(files);
+  };
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    if (e.dataTransfer.types?.includes('Files')) {
+      setIsDraggingOver(true);
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setIsDraggingOver(false);
+    }
+  };
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setIsDraggingOver(false);
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (files.length === 0) return;
+    await ingestImageFiles(files);
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imgFiles = items
+      .filter((it) => it.kind === 'file' && it.type.startsWith('image/'))
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (imgFiles.length > 0) {
+      e.preventDefault();
+      await ingestImageFiles(imgFiles);
+    }
+  };
+
   return (
-    <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3.5">
+    <div
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      onPaste={handlePaste}
+      className={`relative bg-white rounded-2xl border-2 p-4 space-y-3.5 transition-all ${
+        isDraggingOver
+          ? 'border-emerald-500 bg-emerald-50/40 ring-4 ring-emerald-200/60'
+          : 'border-gray-200'
+      }`}
+    >
+      {/* Overlay Visual Saat User Menarik File ke Atas Area Foto */}
+      {isDraggingOver && (
+        <div className="pointer-events-none absolute inset-0 z-20 rounded-2xl bg-emerald-600/10 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="bg-white border-2 border-dashed border-emerald-500 rounded-2xl px-6 py-4 text-center shadow-lg">
+            <p className="text-2xl mb-1">📥</p>
+            <p className="text-xs font-extrabold text-emerald-800">
+              Lepaskan Foto di Sini untuk Langsung Ditambahkan
+            </p>
+            <p className="text-[11px] text-emerald-600 mt-0.5">
+              Otomatis dikompres &amp; masuk urutan dokumentasi
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Input File Tersembunyi (Multi-Foto + HEIC) */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept="image/*,.heic,.heif"
+        onChange={handleFileInputChange}
+        disabled={uploadProgress !== null}
+        className="hidden"
+      />
+
       {/* Header Bagian Dokumentasi Foto */}
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="space-y-1">
@@ -299,11 +542,30 @@ export function DocumentationPhotoPicker({
             </span>
           </div>
           <p className="text-[11px] text-gray-500 leading-relaxed">
-            Ketuk foto satu per satu dari awal untuk menentukan urutan tampil (<strong>Foto ke-1, ke-2, ke-3, dst.</strong> — otomatis disusun 3 foto per baris), lalu pilih 1 foto khusus untuk <strong>Foto Bersama Pihak Perusahaan</strong>.
+            <strong>Tarik &amp; lepas (Drag &amp; Drop)</strong> atau unggah foto langsung di sini, ketuk untuk mengatur urutan (<strong>3 foto/baris</strong>), lalu pilih 1 <strong>Foto Bersama</strong>.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={uploadProgress !== null}
+            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors disabled:opacity-50"
+          >
+            {uploadProgress
+              ? `⏳ Proses ${uploadProgress.current}/${uploadProgress.total}...`
+              : '+ Upload Foto'}
+          </button>
+          {photos.length > 0 && orderedPhotos.length < photos.filter((p) => !p.isJointPhoto).length && (
+            <button
+              type="button"
+              onClick={() => onChange((prev) => selectAllDocPhotosInOrder(prev))}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-[11px] font-bold transition-colors"
+            >
+              ✓ Pilih Semua
+            </button>
+          )}
           {(orderedPhotos.length > 0 || jointPhoto) && (
             <button
               type="button"
@@ -325,6 +587,59 @@ export function DocumentationPhotoPicker({
           )}
         </div>
       </div>
+
+      {/* Dropzone Drag & Drop Interaktif (Selalu Tersedia — Luas saat kosong, Ringkas saat sudah ada foto) */}
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => fileInputRef.current?.click()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            fileInputRef.current?.click();
+          }
+        }}
+        className={`w-full rounded-xl border-2 border-dashed transition-all cursor-pointer flex items-center justify-center text-center ${
+          photos.length === 0 ? 'p-6 flex-col gap-2' : 'px-4 py-2.5 flex-row gap-3'
+        } ${
+          isDraggingOver
+            ? 'border-emerald-500 bg-emerald-50'
+            : 'border-emerald-300/80 bg-emerald-50/30 hover:bg-emerald-50/70 hover:border-emerald-400'
+        }`}
+      >
+        <span className={photos.length === 0 ? 'text-3xl' : 'text-lg shrink-0'}>📤</span>
+        <div className={photos.length === 0 ? 'space-y-1' : 'text-left flex-1 min-w-0'}>
+          <p className="text-xs font-extrabold text-emerald-900">
+            {uploadProgress
+              ? `Mengompres & menambahkan foto (${uploadProgress.current}/${uploadProgress.total})...`
+              : photos.length === 0
+              ? 'Tarik & Lepas (Drag & Drop) Foto ke Sini atau Klik untuk Memilih'
+              : 'Tarik & Lepas foto tambahan ke sini atau klik untuk menambah foto dari perangkat'}
+          </p>
+          <p className="text-[10.5px] text-emerald-700/80">
+            Mendukung multi-foto (JPG, PNG, WebP, HEIC iPhone) &amp; Paste (Ctrl+V) • Tidak perlu buat sesi inspeksi dari awal
+          </p>
+        </div>
+      </div>
+
+      {uploadFeedback && (
+        <div
+          className={`px-3 py-2 rounded-xl text-[11px] font-bold flex items-center justify-between gap-2 border ${
+            uploadFeedback.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : 'bg-red-50 text-red-700 border-red-200'
+          }`}
+        >
+          <span>{uploadFeedback.type === 'success' ? '✅' : '⚠️'} {uploadFeedback.text}</span>
+          <button
+            type="button"
+            onClick={() => setUploadFeedback(null)}
+            className="text-xs opacity-60 hover:opacity-100 px-1"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       {/* Slot Khusus Foto Bersama Pihak Perusahaan */}
       {photos.length > 0 && (
@@ -354,12 +669,12 @@ export function DocumentationPhotoPicker({
         ) : (
           <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-800 font-medium">
             👥 <strong>Foto Bersama Pihak Perusahaan belum dipilih.</strong> Klik tombol{' '}
-            <span className="font-bold">👥 Jadikan Foto Bersama</span> pada salah satu foto di bawah yang ingin dimasukkan ke halaman Foto Bersama.
+            <span className="font-bold">👥 Jadikan Foto Bersama</span> pada salah satu foto di bawah.
           </div>
         )
       )}
 
-      {/* Strip Urutan Foto Dokumentasi Terpilih (#1 -> #2 -> #3 ...) */}
+      {/* Strip Urutan Foto Dokumentasi Terpilih (#1 -> #2 -> #3 ...) dengan Geser Kiri/Kanan */}
       {photos.length > 0 && (
         orderedPhotos.length > 0 ? (
           <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-2">
@@ -368,36 +683,60 @@ export function DocumentationPhotoPicker({
                 Urutan Foto Dokumentasi Terpilih ({orderedPhotos.length}):
               </span>
               <span className="text-[10px] text-emerald-700">
-                Klik × untuk menghapus &amp; menggeser nomor otomatis
+                Geser ◀ ▶ untuk tukar urutan, atau × untuk lepas
               </span>
             </div>
-            <div className="flex items-center gap-2 overflow-x-auto pb-1">
-              {orderedPhotos.map((item) => (
-                <div key={item.id} className="relative shrink-0 group">
-                  <img
-                    src={resolveSrc(item)}
-                    alt={item.caption}
-                    className="w-14 h-14 object-cover rounded-lg border-2 border-emerald-500 bg-gray-100"
-                  />
-                  <span className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow border border-white">
-                    {item.selectionOrder}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, item.id))}
-                    title={`Hapus Foto #${item.selectionOrder}`}
-                    aria-label={`Hapus Foto #${item.selectionOrder}`}
-                    className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-white text-gray-700 hover:bg-red-600 hover:text-white border border-gray-300 text-[10px] font-black flex items-center justify-center shadow"
-                  >
-                    ×
-                  </button>
+            <div className="flex items-center gap-2.5 overflow-x-auto pb-1">
+              {orderedPhotos.map((item, idx) => (
+                <div key={item.id} className="relative shrink-0 flex flex-col items-center gap-1">
+                  <div className="relative">
+                    <img
+                      src={resolveSrc(item)}
+                      alt={item.caption}
+                      className="w-14 h-14 object-cover rounded-lg border-2 border-emerald-500 bg-gray-100"
+                    />
+                    <span className="absolute -top-1.5 -left-1.5 w-5 h-5 rounded-full bg-emerald-600 text-white text-[10px] font-black flex items-center justify-center shadow border border-white">
+                      {item.selectionOrder}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, item.id))}
+                      title={`Lepas Foto #${item.selectionOrder}`}
+                      aria-label={`Lepas Foto #${item.selectionOrder}`}
+                      className="absolute -top-1.5 -right-1.5 w-5 h-5 rounded-full bg-white text-gray-700 hover:bg-red-600 hover:text-white border border-gray-300 text-[10px] font-black flex items-center justify-center shadow"
+                    >
+                      ×
+                    </button>
+                  </div>
+                  {orderedPhotos.length > 1 && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => onChange((prev) => moveDocPhotoOrder(prev, item.id, -1))}
+                        className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-[9px] font-bold text-emerald-700 disabled:opacity-30"
+                        title="Geser ke kiri"
+                      >
+                        ◀
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === orderedPhotos.length - 1}
+                        onClick={() => onChange((prev) => moveDocPhotoOrder(prev, item.id, 1))}
+                        className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 text-[9px] font-bold text-emerald-700 disabled:opacity-30"
+                        title="Geser ke kanan"
+                      >
+                        ▶
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
           </div>
         ) : (
           <div className="p-2.5 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-[11px] text-slate-600 font-medium text-center">
-            👆 <strong>Belum ada foto dokumentasi yang dipilih.</strong> Ketuk gambar di bawah secara berurutan untuk memilih <strong>Foto ke-1</strong>, lalu <strong>ke-2</strong>, <strong>ke-3</strong>, dan seterusnya.
+            👆 <strong>Belum ada foto dokumentasi yang dipilih.</strong> Ketuk gambar di bawah secara berurutan atau tekan <strong>✓ Pilih Semua</strong>.
           </div>
         )
       )}
@@ -422,13 +761,9 @@ export function DocumentationPhotoPicker({
         </div>
       )}
 
-      {/* Galeri Pilih Foto Gaya TikTok / Instagram */}
-      {photos.length === 0 ? (
-        <p className="text-xs text-gray-400 text-center py-6 bg-gray-50 rounded-xl border border-dashed border-gray-200">
-          Tidak ada foto pada sesi inspeksi ini.
-        </p>
-      ) : (
-        <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+      {/* Galeri Pilih Foto */}
+      {photos.length > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 sm:gap-3">
           {photos.map((p) => {
             const isOrdered = p.selectionOrder !== null && !p.isJointPhoto;
             return (
@@ -442,49 +777,62 @@ export function DocumentationPhotoPicker({
                     : 'border-gray-200 bg-white hover:border-emerald-300'
                 }`}
               >
-                {/* Thumbnail Bisa Diketuk Langsung untuk Pilih/Batal Urutan */}
-                <button
-                  type="button"
-                  onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, p.id))}
-                  title={
-                    isOrdered
-                      ? `Batal pilih Foto ke-${p.selectionOrder}`
-                      : `Ketuk untuk menjadikan Foto ke-${nextOrder}`
-                  }
-                  className="relative w-full block rounded-lg overflow-hidden bg-gray-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                >
-                  <img
-                    src={resolveSrc(p)}
-                    alt={p.caption}
-                    className="w-full h-32 sm:h-36 object-cover"
-                  />
-
-                  {/* Lingkaran Nomor Gaya TikTok / Instagram di Pojok Kanan Atas */}
-                  <span
-                    className={`absolute top-2 right-2 w-7 h-7 rounded-full flex items-center justify-center text-xs font-black border-2 border-white shadow-md transition-transform ${
+                <div className="relative">
+                  {/* Thumbnail Bisa Diketuk Langsung untuk Pilih/Batal Urutan */}
+                  <button
+                    type="button"
+                    onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, p.id))}
+                    title={
                       isOrdered
-                        ? 'bg-emerald-600 text-white scale-105'
-                        : p.isJointPhoto
-                        ? 'bg-amber-500 text-white scale-105'
-                        : 'bg-black/40 text-white/90 hover:bg-emerald-600/80'
-                    }`}
+                        ? `Batal pilih Foto ke-${p.selectionOrder}`
+                        : `Ketuk untuk menjadikan Foto ke-${nextOrder}`
+                    }
+                    className="relative w-full block rounded-lg overflow-hidden bg-gray-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   >
-                    {isOrdered ? p.selectionOrder : p.isJointPhoto ? '★' : ''}
-                  </span>
+                    <img
+                      src={resolveSrc(p)}
+                      alt={p.caption}
+                      className="w-full h-32 sm:h-36 object-cover"
+                    />
 
-                  {/* Label Status Jelas di Pojok Kiri Bawah Foto */}
-                  {(isOrdered || p.isJointPhoto) && (
+                    {/* Lingkaran Nomor Gaya TikTok / Instagram di Pojok Kanan Atas */}
                     <span
-                      className={`absolute bottom-2 left-2 px-2 py-0.5 rounded-md text-[10px] font-extrabold text-white shadow ${
-                        p.isJointPhoto ? 'bg-amber-600/95' : 'bg-emerald-600/95'
+                      className={`absolute top-2 right-2 w-7 h-7 rounded-full flex items-center justify-center text-xs font-black border-2 border-white shadow-md transition-transform ${
+                        isOrdered
+                          ? 'bg-emerald-600 text-white scale-105'
+                          : p.isJointPhoto
+                          ? 'bg-amber-500 text-white scale-105'
+                          : 'bg-black/40 text-white/90 hover:bg-emerald-600/80'
                       }`}
                     >
-                      {p.isJointPhoto ? '★ Foto Bersama' : `Foto ke-${p.selectionOrder}`}
+                      {isOrdered ? p.selectionOrder : p.isJointPhoto ? '★' : ''}
                     </span>
-                  )}
-                </button>
 
-                {/* Tombol Aksi Eksplisit (Tanpa Istilah "Grid") */}
+                    {/* Label Status Jelas di Pojok Kiri Bawah Foto */}
+                    {(isOrdered || p.isJointPhoto) && (
+                      <span
+                        className={`absolute bottom-2 left-2 px-2 py-0.5 rounded-md text-[10px] font-extrabold text-white shadow ${
+                          p.isJointPhoto ? 'bg-amber-600/95' : 'bg-emerald-600/95'
+                        }`}
+                      >
+                        {p.isJointPhoto ? '★ Foto Bersama' : `Foto ke-${p.selectionOrder}`}
+                      </span>
+                    )}
+                  </button>
+
+                  {/* Tombol Hapus Foto dari Daftar Laporan di Pojok Kiri Atas */}
+                  <button
+                    type="button"
+                    onClick={() => onChange((prev) => removeDocPhoto(prev, p.id))}
+                    title="Hapus foto ini dari daftar laporan"
+                    aria-label="Hapus foto dari daftar laporan"
+                    className="absolute top-2 left-2 w-6 h-6 rounded-full bg-black/55 hover:bg-red-600 text-white text-[11px] font-bold flex items-center justify-center shadow transition-colors"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                {/* Tombol Aksi Eksplisit */}
                 <div className="flex flex-col gap-1.5">
                   <button
                     type="button"
@@ -507,7 +855,7 @@ export function DocumentationPhotoPicker({
                         : 'bg-amber-50/80 text-amber-800 border-amber-200 hover:bg-amber-100'
                     }`}
                   >
-                    {p.isJointPhoto ? '★ Terpilih: Foto Bersama' : '👥 Jadikan Foto Bersama'}
+                    {p.isJointPhoto ? '★ Foto Bersama' : '👥 Foto Bersama'}
                   </button>
                 </div>
 
@@ -522,7 +870,7 @@ export function DocumentationPhotoPicker({
                     );
                   }}
                   placeholder="Tulis keterangan foto..."
-                  className="w-full px-2.5 py-1.5 text-xs bg-white border border-gray-200 rounded-lg focus:outline-none focus:border-emerald-500"
+                  className="w-full px-2.5 py-1.5 text-xs bg-white text-gray-900 border border-gray-200 rounded-lg focus:outline-none focus:border-emerald-500"
                 />
               </div>
             );

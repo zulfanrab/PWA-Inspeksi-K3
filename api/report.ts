@@ -182,73 +182,153 @@ function parseGeminiJson(rawText: string): any {
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
-  return JSON.parse(cleaned);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error('Respon AI tidak berformat JSON yang valid. Silakan coba lagi.');
+  }
+}
+
+class AiApiError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 502) {
+    super(message);
+    this.name = 'AiApiError';
+    this.statusCode = statusCode;
+  }
+}
+
+function getAiModelCandidates(tier: 'fast' | 'pro' = 'fast'): string[] {
+  const envModel = String(process.env.GEMINI_MODEL || '').trim();
+  const baseList =
+    tier === 'pro'
+      ? [
+          'gemini-3.5-flash-lite',
+          'gemini-3-flash-preview',
+          'gemini-3.1-flash-lite',
+          'gemini-flash-lite-latest',
+          'gemini-3.5-flash',
+        ]
+      : [
+          'gemini-3.5-flash-lite',
+          'gemini-3.1-flash-lite',
+          'gemini-flash-lite-latest',
+          'gemini-3-flash-preview',
+        ];
+  if (!envModel) return baseList;
+  return Array.from(new Set([envModel, ...baseList]));
+}
+
+function sanitizeAiErrorMessage(raw: string): string {
+  // Jangan pernah mengekspos API key ke client
+  return raw.replace(/key=[A-Za-z0-9_-]+/gi, 'key=***').replace(/AIza[0-9A-Za-z_-]{20,}/g, 'AIza***');
 }
 
 async function generateContentWithRetry(
   genAI: GoogleGenerativeAI,
   modelCandidates: string[],
   requestConfig: any
-) {
+): Promise<{ result: any; modelUsed: string }> {
   let lastError: any;
   const startedAt = Date.now();
-  const TOTAL_BUDGET_MS = 8500;
+  const TOTAL_BUDGET_MS = 28000;
 
   for (let i = 0; i < modelCandidates.length; i++) {
     const modelName = modelCandidates[i];
     const hasFallbackNext = i < modelCandidates.length - 1;
     const budgetLeft = TOTAL_BUDGET_MS - (Date.now() - startedAt);
-    if (budgetLeft <= 1200) break;
+    if (budgetLeft <= 2000) break;
 
     const model = genAI.getGenerativeModel({ model: modelName });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const remainingMs = TOTAL_BUDGET_MS - (Date.now() - startedAt);
-      if (remainingMs <= 1200) break;
-      const attemptTimeout = hasFallbackNext ? Math.min(4800, remainingMs) : remainingMs;
-      try {
-        return await model.generateContent(requestConfig, { timeout: attemptTimeout });
-      } catch (err: any) {
-        lastError = err;
-        const msg = String(err?.message || '').toLowerCase();
-        const isNotFound = err?.status === 404 || msg.includes('404') || msg.includes('no longer available');
-        if (isNotFound) {
-          break;
-        }
-        const isTransient =
-          err?.status === 503 ||
-          err?.status === 429 ||
-          err?.status === 500 ||
-          msg.includes('503') ||
-          msg.includes('429') ||
-          msg.includes('high demand') ||
-          msg.includes('overloaded') ||
-          msg.includes('resource_exhausted') ||
-          msg.includes('unavailable') ||
-          msg.includes('timeout') ||
-          msg.includes('abort');
+    const attemptTimeout = hasFallbackNext ? Math.min(11000, budgetLeft) : budgetLeft;
 
-        const afterErrLeft = TOTAL_BUDGET_MS - (Date.now() - startedAt);
-        // Jika ada fallback model dan waktu mepet, langsung lompat ke model fallback agar cepat
-        if (isTransient && attempt === 0 && afterErrLeft > 4200 && !hasFallbackNext) {
-          await new Promise((r) => setTimeout(r, 400));
-          continue;
-        }
-        if (isTransient && hasFallbackNext) {
-          break;
-        }
-        if (isTransient && attempt === 0 && afterErrLeft > 3000) {
-          await new Promise((r) => setTimeout(r, 350));
-          continue;
-        }
+    try {
+      const result = await model.generateContent(requestConfig, { timeout: attemptTimeout });
+      return { result, modelUsed: modelName };
+    } catch (err: any) {
+      lastError = err;
+      const msg = String(err?.message || '').toLowerCase();
+      console.warn(`[api/report][AI] Model ${modelName} gagal (${err?.status || 'err'}):`, sanitizeAiErrorMessage(String(err?.message || '')));
+
+      const isAuthInvalid =
+        err?.status === 401 ||
+        err?.status === 403 ||
+        msg.includes('api key not valid') ||
+        msg.includes('api_key_invalid') ||
+        msg.includes('permission_denied');
+      if (isAuthInvalid) {
+        throw new AiApiError(
+          'API Key Gemini tidak valid atau tidak memiliki izin. Periksa GEMINI_API_KEY di pengaturan server Vercel.',
+          401
+        );
+      }
+
+      const isNotFound =
+        err?.status === 404 ||
+        msg.includes('404') ||
+        msg.includes('not found') ||
+        msg.includes('no longer available');
+      if (isNotFound) {
+        continue;
+      }
+
+      const isTransient =
+        err?.status === 503 ||
+        err?.status === 429 ||
+        err?.status === 500 ||
+        msg.includes('503') ||
+        msg.includes('429') ||
+        msg.includes('high demand') ||
+        msg.includes('overloaded') ||
+        msg.includes('resource_exhausted') ||
+        msg.includes('quota') ||
+        msg.includes('unavailable') ||
+        msg.includes('timeout') ||
+        msg.includes('abort');
+
+      if (isTransient && hasFallbackNext) {
+        continue;
+      }
+      if (!hasFallbackNext) {
         break;
       }
     }
   }
+
   const lastMsg = String(lastError?.message || '').toLowerCase();
-  if (lastError?.status === 503 || lastError?.status === 429 || lastMsg.includes('503') || lastMsg.includes('429') || lastMsg.includes('high demand')) {
-    throw new Error('Server AI Gemini sedang padat sementara (503/429). Silakan tunggu beberapa detik lalu coba lagi.');
+  if (lastError?.status === 429 || lastMsg.includes('429') || lastMsg.includes('quota') || lastMsg.includes('resource_exhausted')) {
+    throw new AiApiError(
+      'Kuota permintaan AI Gemini sedang penuh sementara (429). Silakan tunggu 15–30 detik lalu coba lagi.',
+      429
+    );
   }
-  throw lastError;
+  if (lastError?.status === 503 || lastMsg.includes('503') || lastMsg.includes('high demand') || lastMsg.includes('overloaded')) {
+    throw new AiApiError(
+      'Server AI Gemini sedang padat sementara (503). Silakan tunggu beberapa detik lalu coba lagi.',
+      503
+    );
+  }
+  if (lastMsg.includes('timeout') || lastMsg.includes('abort')) {
+    throw new AiApiError(
+      'Permintaan ke AI Gemini melebihi batas waktu. Coba kurangi jumlah foto atau ulangi beberapa detik lagi.',
+      504
+    );
+  }
+  if (lastError?.status === 404 || lastMsg.includes('404') || lastMsg.includes('no longer available')) {
+    throw new AiApiError(
+      'Model AI Gemini yang diminta sedang tidak tersedia (404). Hubungi admin untuk memperbarui daftar model.',
+      502
+    );
+  }
+  throw new AiApiError(
+    `Layanan AI Gemini gagal merespons: ${sanitizeAiErrorMessage(String(lastError?.message || 'Kesalahan tidak diketahui')).slice(0, 180)}`,
+    502
+  );
 }
 
 // 2. NARRATIVE
@@ -260,24 +340,16 @@ async function handleNarrative(req: VercelRequest, res: VercelResponse) {
     return res.status(400).json({ error: 'Payload tidak valid: systemPrompt dan prompts wajib ada.' });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return res.status(200).json({
-      success: true,
-      data: {
-        executiveSummary: "(API Key Gemini belum diset. Silakan edit teks ini secara manual)",
-        findingsNarrative: "(API Key Gemini belum diset. Silakan edit teks ini secara manual)",
-        testResultsNarrative: "(API Key Gemini belum diset. Silakan edit teks ini secara manual)",
-        recommendations: "(API Key Gemini belum diset. Silakan edit teks ini secara manual)",
-        conclusion: "(API Key Gemini belum diset. Silakan edit teks ini secara manual)"
-      }
+    return res.status(503).json({
+      success: false,
+      error: 'GEMINI_API_KEY belum dikonfigurasi di environment server (Vercel). Silakan atur GEMINI_API_KEY lalu redeploy.',
     });
   }
 
   const genAI = new GoogleGenerativeAI(apiKey);
-  const modelCandidates = modelTier === 'pro'
-    ? ['gemini-2.5-pro', 'gemini-2.5-flash']
-    : ['gemini-2.5-flash', 'gemini-2.5-pro'];
+  const modelCandidates = getAiModelCandidates(modelTier === 'pro' ? 'pro' : 'fast');
 
   const promptInstructions = `
 Ikuti instruksi sistem berikut secara ketat:
@@ -303,6 +375,7 @@ ${prompts.recommendations}
 5. Conclusion:
 ${prompts.conclusion}
 
+ATURAN FORMAT SIMBOL: Gunakan simbol teknis yang benar seperti ± (bukan +-), mm² (bukan mm2), m² (bukan m2), Ω, dan °C.
 Kembalikan respon Anda strictly dalam bentuk JSON sesuai dengan schema yang ditentukan.
 `;
 
@@ -325,11 +398,12 @@ Kembalikan respon Anda strictly dalam bentuk JSON sesuai dengan schema yang dite
     }
   };
 
-  const result = await generateContentWithRetry(genAI, modelCandidates, requestConfig);
+  const { result, modelUsed } = await generateContentWithRetry(genAI, modelCandidates, requestConfig);
   const parsedNarrative = parseGeminiJson(result.response.text());
 
   return res.status(200).json({
     success: true,
+    modelUsed,
     data: parsedNarrative
   });
 }
@@ -721,7 +795,41 @@ async function handleGenerate(req: VercelRequest, res: VercelResponse) {
     }))
   };
 
-  doc.render(templateData);
+  const SKIP_SYMBOL_KEYS = new Set([
+    'id', 'cloudId', 'inspectionId', 'itemId', 'componentId', 'categoryId',
+    'driveFolderId', 'driveFileId', 'docxDriveFileId', 'pdfDriveFileId',
+    'reportNumber', 'inspectorRegNumber', 'inspectorCertNumber',
+    'inspectionDate', 'reportDate', 'dataUrl', 'image', 'bapImage',
+    'jointPhoto', 'skpAhliImage', 'skpPerusahaanImage', 'img1', 'img2', 'img3',
+    'sourceFileName', 'fileName', 'result',
+  ]);
+  const formatSymbolsDeep = (val: any, key?: string): any => {
+    if (key && SKIP_SYMBOL_KEYS.has(key)) return val;
+    if (typeof val === 'string') {
+      if (val.startsWith('data:image/') || val.includes('base64,')) return val;
+      return val
+        .replace(/(^|[\s(:])(?:\+\/-|\+-)(?=\s|\d|$)/g, '$1±')
+        .replace(/(^|[\s\d(])(mm)2(?![a-zA-Z0-9])/gi, '$1mm²')
+        .replace(/(^|[\s\d(])(cm)2(?![a-zA-Z0-9])/gi, '$1cm²')
+        .replace(/(\d\s*)(m)2(?=$|[\s),.;/])/gi, '$1m²')
+        .replace(/(^|[\s\d(])(mm)3(?![a-zA-Z0-9])/gi, '$1mm³')
+        .replace(/(^|[\s\d(])(cm)3(?![a-zA-Z0-9])/gi, '$1cm³')
+        .replace(/(\d\s*)(m)3(?=$|[\s),.;/])/gi, '$1m³')
+        .replace(/\^2(?![0-9])/g, '²')
+        .replace(/\^3(?![0-9])/g, '³');
+    }
+    if (Array.isArray(val)) return val.map((item) => formatSymbolsDeep(item));
+    if (val && typeof val === 'object') {
+      const out: Record<string, any> = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = formatSymbolsDeep(v, k);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  doc.render(formatSymbolsDeep(templateData));
 
   const outputBuffer = doc.getZip().generate({
     type: 'nodebuffer',
@@ -1150,17 +1258,20 @@ async function handleInspectors(req: VercelRequest, res: VercelResponse) {
   return res.status(405).json({ error: 'Method not allowed' });
 }
 
-// 7. VISION & PRE-FLIGHT QC (Gemini 2.5 Flash + Fallback Stabil)
+// 7. VISION & PRE-FLIGHT QC (Gemini 3.5 Flash Lite + Fallback Stabil)
 async function handleVision(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    return res.status(400).json({ error: 'GEMINI_API_KEY belum dikonfigurasi di server.' });
+    return res.status(503).json({
+      success: false,
+      error: 'GEMINI_API_KEY belum dikonfigurasi di environment server (Vercel).',
+    });
   }
 
   const { mode, inspectionType, imageDataUrl, photos, context, payload } = req.body || {};
   const genAI = new GoogleGenerativeAI(apiKey);
-  const flashCandidates = ['gemini-2.5-flash', 'gemini-2.5-pro'];
+  const flashCandidates = getAiModelCandidates('fast');
 
   if (mode === 'ocr_meter') {
     if (!imageDataUrl) return res.status(400).json({ error: 'imageDataUrl wajib diisi.' });
@@ -1173,7 +1284,7 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
 
     const isIlVision = String(inspectionType || '').toUpperCase() === 'IL';
 
-    const result = await generateContentWithRetry(genAI, flashCandidates, {
+    const { result, modelUsed } = await generateContentWithRetry(genAI, flashCandidates, {
       contents: [
         {
           role: 'user',
@@ -1181,7 +1292,7 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
             { inlineData: { data: base64, mimeType } },
             {
               text: isIlVision
-                ? 'Baca layar alat ukur kelistrikan (Clamp Meter, Multimeter, Thermograph, atau Earth Tester) pada foto ini. Ekstrak nilai angka yang terbaca (arus R/S/T dalam Ampere, tegangan dalam Volt, suhu °C, atau tahanan pentanahan dalam Ohm) tanpa satuan, lalu kembalikan JSON. Kosongkan field yang tidak tampak.'
+                ? 'Baca layar alat ukur kelistrikan (Clamp Meter, Multimeter, Thermograph, atau Earth Tester) pada foto ini. Ekstrak nilai angka yang terbaca (arus R/S/T dalam Ampere, tegangan dalam Volt, suhu R/S/T dalam °C, atau tahanan pentanahan dalam Ohm) tanpa satuan, lalu kembalikan JSON. Kosongkan field yang tidak tampak.'
                 : 'Baca layar alat ukur Earth Tester pada foto ini. Ekstrak angka tahanan pembumian dalam Ohm (hanya angka desimal, misal "1.39") dan merk/tipe alat ukur jika terlihat. Kembalikan JSON.'
             }
           ]
@@ -1197,7 +1308,9 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
                 arusS: { type: SchemaType.STRING, description: 'Angka arus Phasa S (A) bila terlihat' },
                 arusT: { type: SchemaType.STRING, description: 'Angka arus Phasa T (A) bila terlihat' },
                 teganganVolt: { type: SchemaType.STRING, description: 'Angka tegangan Volt bila terlihat' },
-                suhuR: { type: SchemaType.STRING, description: 'Angka suhu °C bila terlihat (thermograph)' },
+                suhuR: { type: SchemaType.STRING, description: 'Angka suhu R (°C) bila terlihat (thermograph)' },
+                suhuS: { type: SchemaType.STRING, description: 'Angka suhu S (°C) bila terlihat (thermograph)' },
+                suhuT: { type: SchemaType.STRING, description: 'Angka suhu T (°C) bila terlihat (thermograph)' },
                 tahananPentanahan: { type: SchemaType.STRING, description: 'Angka tahanan pembumian Ohm bila terlihat' },
                 toolBrand: { type: SchemaType.STRING, description: 'Merk/tipe alat ukur jika terlihat' }
               }
@@ -1215,6 +1328,7 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       success: true,
+      modelUsed,
       data: parseGeminiJson(result.response.text())
     });
   }
@@ -1224,23 +1338,31 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
       return res.status(400).json({ error: 'photos wajib diisi.' });
     }
     const parts: any[] = [];
+    let validImageCount = 0;
     photos.slice(0, 12).forEach((p: any, idx: number) => {
       const m = String(p.dataUrl || '').match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/i);
       if (m) {
         const mimeType = m[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : m[1].toLowerCase();
         parts.push({ text: `Foto ID: ${p.id} (Urutan ${idx + 1})` });
         parts.push({ inlineData: { data: m[2], mimeType } });
+        validImageCount++;
       }
     });
+
+    if (validImageCount === 0) {
+      return res.status(400).json({
+        error: 'Tidak ada gambar valid yang dapat dikirim ke AI. Pastikan foto sudah termuat dengan baik.',
+      });
+    }
 
     const isIlPhotos = String(context?.inspectionType || inspectionType || '').toUpperCase() === 'IL';
     parts.push({
       text: isIlPhotos
-        ? `Identifikasi setiap foto pemeriksaan Instalasi Listrik ini (misal: Panel LVMDP/SDP ${context?.lokasiPanel || ''}, Tampak Dalam Panel & Busbar, Pengaman MCCB/ACB, Pengukuran Arus R/S/T ${context?.arusR || ''}/${context?.arusS || ''}/${context?.arusT || ''} A dengan Clamp Meter, Pengukuran Suhu Thermograph, Pengukuran Grounding ${context?.tahananPentanahan || ''} Ohm, atau Foto Bersama Pihak Perusahaan). Berikan caption Bahasa Indonesia formal yang singkat & konsisten untuk setiap ID, dan tandai isJointPhoto=true maksimal pada 1 foto bersama tim/perusahaan jika ada.`
-        : `Identifikasi setiap foto inspeksi penyalur petir ini (misal: Air Terminal / Splitzen, Box Kontrol / Test Joint, Pengukuran Grounding ${context?.tahananPembumian || ''} Ohm dengan ${context?.measuringTool || 'Earth Tester'}, atau Foto Bersama Pihak Perusahaan). Berikan caption Bahasa Indonesia formal yang singkat & konsisten untuk setiap ID, dan tandai isJointPhoto=true maksimal pada 1 foto bersama tim/perusahaan jika ada.`
+        ? `Identifikasi setiap foto pemeriksaan Instalasi Listrik ini (misal: Panel LVMDP/SDP ${context?.lokasiPanel || ''}, Tampak Dalam Panel & Busbar, Pengaman MCCB/ACB, Pengukuran Arus R/S/T ${context?.arusR || ''}/${context?.arusS || ''}/${context?.arusT || ''} A dengan Clamp Meter, Pengukuran Suhu Thermograph, Pengukuran Grounding ${context?.tahananPentanahan || ''} Ω, atau Foto Bersama Pihak Perusahaan). Berikan caption Bahasa Indonesia formal yang singkat & konsisten untuk setiap ID, dan tandai isJointPhoto=true maksimal pada 1 foto bersama tim/perusahaan jika ada.`
+        : `Identifikasi setiap foto inspeksi penyalur petir ini (misal: Air Terminal / Splitzen, Box Kontrol / Test Joint, Pengukuran Grounding ${context?.tahananPembumian || ''} Ω dengan ${context?.measuringTool || 'Earth Tester'}, atau Foto Bersama Pihak Perusahaan). Berikan caption Bahasa Indonesia formal yang singkat & konsisten untuk setiap ID, dan tandai isJointPhoto=true maksimal pada 1 foto bersama tim/perusahaan jika ada.`
     });
 
-    const result = await generateContentWithRetry(genAI, flashCandidates, {
+    const { result, modelUsed } = await generateContentWithRetry(genAI, flashCandidates, {
       contents: [{ role: 'user', parts }],
       generationConfig: {
         responseMimeType: 'application/json',
@@ -1268,21 +1390,22 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
 
     return res.status(200).json({
       success: true,
+      modelUsed,
       data: parseGeminiJson(result.response.text())
     });
   }
 
   if (mode === 'preflight_qc') {
     const isIlQc = String(payload?.inspectionType || inspectionType || '').toUpperCase() === 'IL';
-    const result = await generateContentWithRetry(genAI, flashCandidates, {
+    const { result, modelUsed } = await generateContentWithRetry(genAI, flashCandidates, {
       contents: [
         {
           role: 'user',
           parts: [
             {
               text: isIlQc
-                ? `Periksa konsistensi angka perhitungan PUIL 2011 (In, KHA >= 125% In, Rating CB >= 115% In, I unbalance < 20%, Pentanahan <= 5 Ohm) terhadap narasi Pemeriksaan, Pengujian, Kesimpulan, dan Syarat-Syarat pada payload laporan IL berikut. Jawab singkat dalam 2-4 poin Bahasa Indonesia:\n${JSON.stringify(payload)}`
-                : `Periksa konsistensi angka & status hukum K3 pada payload laporan IPP berikut (apakah angka tahanan pembumian di tabel sama dengan di narasi, apakah status memenuhi <= 5 Ohm konsisten dengan kesimpulan). Jawab singkat dalam 2-4 poin Bahasa Indonesia:\n${JSON.stringify(payload)}`
+                ? `Periksa konsistensi angka perhitungan PUIL 2011 (In, KHA ≥ 125% In, Rating CB ≥ 115% In, I unbalance < 20%, Pentanahan ≤ 5 Ω) terhadap narasi Pemeriksaan, Pengujian, Kesimpulan, dan Syarat-Syarat pada payload laporan IL berikut. Jawab singkat dalam 2-4 poin Bahasa Indonesia:\n${JSON.stringify(payload)}`
+                : `Periksa konsistensi angka & status hukum K3 pada payload laporan IPP berikut (apakah angka tahanan pembumian di tabel sama dengan di narasi, apakah status memenuhi ≤ 5 Ω konsisten dengan kesimpulan). Jawab singkat dalam 2-4 poin Bahasa Indonesia:\n${JSON.stringify(payload)}`
             }
           ]
         }
@@ -1291,6 +1414,7 @@ async function handleVision(req: VercelRequest, res: VercelResponse) {
     });
     return res.status(200).json({
       success: true,
+      modelUsed,
       data: { summary: result.response.text() }
     });
   }
@@ -1692,9 +1816,19 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   } catch (error: any) {
     console.error(`[api/report] Error in action ${action}:`, error);
+    if (error instanceof AiApiError) {
+      return res.status(error.statusCode).json({ success: false, error: error.message });
+    }
     const msg = String(error?.message || '');
     const isClientValidation =
       msg.includes('tidak valid') || msg.includes('wajib') || msg.includes('tidak ditemukan');
+    const isAiAction = action === 'narrative' || action === 'vision';
+    if (isAiAction && msg) {
+      return res.status(502).json({
+        success: false,
+        error: sanitizeAiErrorMessage(msg).slice(0, 220),
+      });
+    }
     return res
       .status(isClientValidation ? 400 : 500)
       .json({ error: isClientValidation ? msg : 'Terjadi kesalahan saat memproses laporan.' });

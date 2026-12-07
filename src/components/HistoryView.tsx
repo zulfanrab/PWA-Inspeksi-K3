@@ -73,18 +73,29 @@ export function HistoryView({
   const [searchQuery, setSearchQuery] = useState('');
   const [filterYear, setFilterYear] = useState<string>('Semua');
   const [filterSifat, setFilterSifat] = useState<'Semua' | 'Baru' | 'Berkala'>('Semua');
+  const [filterObjectType, setFilterObjectType] = useState<string>('Semua');
+  const [recentLimit, setRecentLimit] = useState<number>(15);
 
   const availableYears = useMemo(() => {
     const years = new Set(history.map((item) => getInspectionYear(item)));
     return ['Semua', ...Array.from(years).sort((a, b) => b.localeCompare(a))];
   }, [history]);
 
+  const availableObjectTypes = useMemo(() => {
+    const types = new Set(history.map((item) => item.objectType).filter(Boolean));
+    return ['Semua', ...Array.from(types).sort((a, b) => a.localeCompare(b))];
+  }, [history]);
+
   const filtered = useMemo(() => {
-    const q = searchQuery.toLowerCase();
+    const q = searchQuery.toLowerCase().trim();
     return history.filter((item) => {
       const matchesSearch =
+        !q ||
         item.clientName.toLowerCase().includes(q) ||
-        item.unitData?.namaUnit?.toLowerCase().includes(q) ||
+        (item.unitData?.namaUnit || '').toLowerCase().includes(q) ||
+        (item.unitData?.lokasiUnit || '').toLowerCase().includes(q) ||
+        (item.unitData?.nomorSeri || '').toLowerCase().includes(q) ||
+        (item.unitData?.merekModel || '').toLowerCase().includes(q) ||
         item.objectType.toLowerCase().includes(q);
 
       const matchesYear =
@@ -94,13 +105,35 @@ export function HistoryView({
       const matchesSifat =
         filterSifat === 'Semua' || sifat === filterSifat;
 
-      return matchesSearch && matchesYear && matchesSifat;
+      const matchesType =
+        filterObjectType === 'Semua' || item.objectType === filterObjectType;
+
+      return matchesSearch && matchesYear && matchesSifat && matchesType;
     });
-  }, [history, searchQuery, filterYear, filterSifat]);
+  }, [history, searchQuery, filterYear, filterSifat, filterObjectType]);
+
+  const hasActiveFilter =
+    searchQuery.trim() !== '' ||
+    filterYear !== 'Semua' ||
+    filterSifat !== 'Semua' ||
+    filterObjectType !== 'Semua';
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setFilterYear('Semua');
+    setFilterSifat('Semua');
+    setFilterObjectType('Semua');
+    setRecentLimit(15);
+  };
+
+  const recentSorted = useMemo(
+    () => [...filtered].sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt)),
+    [filtered]
+  );
 
   const recent = useMemo(
-    () => [...filtered].sort((a, b) => (b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt)).slice(0, 5),
-    [filtered]
+    () => (hasActiveFilter ? recentSorted : recentSorted.slice(0, recentLimit)),
+    [recentSorted, hasActiveFilter, recentLimit]
   );
 
   const byClient = useMemo(() => {
@@ -169,16 +202,16 @@ export function HistoryView({
         )}
       </div>
 
-      {/* Filter Tahun & Sifat */}
-      <div className="grid grid-cols-2 gap-3">
+      {/* Filter Tahun, Sifat & Tipe Alat */}
+      <div className="grid grid-cols-3 gap-2">
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">
-            Filter Tahun
+            Tahun
           </label>
           <select
             value={filterYear}
             onChange={(e) => setFilterYear(e.target.value)}
-            className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+            className="w-full px-2.5 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
           >
             {availableYears.map((year) => (
               <option key={year} value={year}>{year === 'Semua' ? 'Semua Tahun' : year}</option>
@@ -187,18 +220,46 @@ export function HistoryView({
         </div>
         <div>
           <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">
-            Filter Sifat
+            Sifat
           </label>
           <select
             value={filterSifat}
             onChange={(e) => setFilterSifat(e.target.value as 'Semua' | 'Baru' | 'Berkala')}
-            className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+            className="w-full px-2.5 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
           >
             <option value="Semua">Semua Sifat</option>
             <option value="Baru">Baru</option>
             <option value="Berkala">Berkala</option>
           </select>
         </div>
+        <div>
+          <label className="block text-[10px] font-bold text-gray-400 uppercase tracking-widest mb-1.5">
+            Tipe Alat
+          </label>
+          <select
+            value={filterObjectType}
+            onChange={(e) => setFilterObjectType(e.target.value)}
+            className="w-full px-2.5 py-2.5 bg-white border border-gray-200 rounded-xl text-xs sm:text-sm text-gray-900 outline-none focus:border-emerald-500 focus:ring-2 focus:ring-emerald-500/20"
+          >
+            {availableObjectTypes.map((tp) => (
+              <option key={tp} value={tp}>{tp === 'Semua' ? 'Semua Tipe' : tp}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Ringkasan Hasil & Reset Filter */}
+      <div className="flex items-center justify-between text-xs text-gray-500 font-semibold px-0.5">
+        <span>Menampilkan {filtered.length} dari {history.length} riwayat unit</span>
+        {hasActiveFilter && (
+          <button
+            type="button"
+            onClick={resetFilters}
+            className="text-emerald-600 font-bold hover:underline"
+          >
+            ↺ Reset Filter
+          </button>
+        )}
       </div>
 
       {/* Tab */}
@@ -211,7 +272,7 @@ export function HistoryView({
               : 'text-gray-400 hover:text-gray-600'
           }`}
         >
-          🕐 Terbaru
+          🕐 Terbaru ({filtered.length})
         </button>
         <button
           onClick={() => setActiveTab('byClient')}
@@ -221,18 +282,33 @@ export function HistoryView({
               : 'text-gray-400 hover:text-gray-600'
           }`}
         >
-          🏢 Per Perusahaan
+          🏢 Per Perusahaan ({byClient.size})
         </button>
       </div>
 
       {activeTab === 'recent' && (
         <div className="space-y-3">
           {recent.length === 0 ? (
-            <p className="text-xs text-gray-400 text-center py-6">Tidak ada hasil untuk "{searchQuery}"</p>
+            <p className="text-xs text-gray-400 text-center py-6">
+              {searchQuery ? `Tidak ada hasil untuk "${searchQuery}"` : 'Tidak ada unit yang cocok dengan filter.'}
+            </p>
           ) : (
-            recent.map((item) => (
-              <HistoryCard key={item.id} {...cardProps(item)} />
-            ))
+            <>
+              {recent.map((item) => (
+                <HistoryCard key={item.id} {...cardProps(item)} />
+              ))}
+              {!hasActiveFilter && recentSorted.length > recentLimit && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setRecentLimit((prev) => prev + 20)}
+                    className="px-4 py-2 rounded-xl bg-white border border-gray-200 hover:bg-gray-50 text-xs font-bold text-gray-700"
+                  >
+                    Tampilkan Lebih Banyak ({recentSorted.length - recentLimit} lagi)
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       )}
