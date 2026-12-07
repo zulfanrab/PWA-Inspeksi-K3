@@ -47,9 +47,23 @@ function formatRelativeUploadTime(ts?: number): string {
 }
 
 export function ReportWizard({ reportId, initialInstantType = null, onClose }: ReportWizardProps) {
-  const [currentStep, setCurrentStep] = useState(1);
+  const [currentStep, setCurrentStep] = useState(() => (!reportId && initialInstantType ? 2 : 1));
   const [inspectionsList, setInspectionsList] = useState<any[]>([]);
-  const [selectedInspection, setSelectedInspection] = useState<any>(null);
+  const [selectedInspection, setSelectedInspection] = useState<any>(() => {
+    if (!reportId && initialInstantType) {
+      const todayIso = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' });
+      return {
+        id: '',
+        isInstant: true,
+        clientName: '',
+        objectType: initialInstantType === 'IPP' ? 'Penyalur Petir' : 'Listrik',
+        tanggal_inspeksi: todayIso,
+        unitData: {},
+        photos: [],
+      };
+    }
+    return null;
+  });
 
   // Filter & Search state untuk Step 1 (Riwayat Unit Terupload)
   const [sourceSearch, setSourceSearch] = useState('');
@@ -107,7 +121,7 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
   const [errors, setErrors] = useState<string[]>([]);
 
   // Tipe inspeksi terdeteksi dari source
-  const [typeCode, setTypeCode] = useState<string>('IL');
+  const [typeCode, setTypeCode] = useState<string>(() => (!reportId && initialInstantType ? initialInstantType : 'IL'));
   const [loadedReportData, setLoadedReportData] = useState<any>(null);
 
   const isDelegatedToSpecialist =
@@ -751,103 +765,8 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
     extraAttachments,
   ]);
 
-  if (typeCode === 'IPP' && selectedInspection && currentStep >= 2) {
-    return (
-      <IppReportWizard
-        key={`IPP_${selectedInspection?.id || 'none'}_${reportId || 'new'}`}
-        selectedInspection={selectedInspection}
-        reportId={reportId}
-        initialReportData={loadedReportData}
-        onChangeSource={() => setCurrentStep(1)}
-        onClose={onClose}
-      />
-    );
-  }
-
-  if (typeCode === 'IL' && selectedInspection && currentStep >= 2) {
-    return (
-      <IlReportWizard
-        key={`IL_${selectedInspection?.id || 'none'}_${reportId || 'new'}`}
-        selectedInspection={selectedInspection}
-        reportId={reportId}
-        initialReportData={loadedReportData}
-        onChangeSource={() => setCurrentStep(1)}
-        onClose={onClose}
-      />
-    );
-  }
-
-  const genericHeaderNode = (
-    <div className="flex items-center justify-between gap-2">
-      <div className="flex items-center gap-3 min-w-0">
-        <button onClick={onClose} className="text-gray-500 hover:text-gray-700 font-bold text-xs">
-          ❌ Batal
-        </button>
-        <span className="h-4 w-[1px] bg-gray-200" />
-        <span className="text-xs font-bold text-gray-700 truncate">
-          Step {currentStep} / 9:{' '}
-          {currentStep === 2
-            ? 'Data Umum'
-            : currentStep === 3
-            ? 'Data Teknis'
-            : currentStep === 4
-            ? 'Visual Checklist'
-            : currentStep === 5
-            ? 'Data Pengujian'
-            : currentStep === 6
-            ? 'Hasil Formula'
-            : currentStep === 7
-            ? 'AI Narrative'
-            : currentStep === 8
-            ? 'Foto & Lampiran'
-            : 'Review & Generate'}
-        </span>
-      </div>
-    </div>
-  );
-
-  const genericFooterNode = !isGenerating && !genLink ? (
-    <div className="flex justify-between gap-2">
-      <button
-        onClick={() => setCurrentStep((prev) => prev - 1)}
-        className="text-xs font-bold text-gray-600 border border-gray-200 bg-white px-4 py-2 rounded-xl hover:bg-gray-50"
-      >
-        ← Kembali
-      </button>
-      {currentStep === 5 ? (
-        <button
-          onClick={handleProceedToCalculations}
-          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
-        >
-          Uji &amp; Hitung K3 →
-        </button>
-      ) : currentStep === 6 ? (
-        <div className="flex gap-2">
-          <button
-            onClick={skipToManualNarrative}
-            className="text-xs font-bold text-gray-700 border border-gray-200 bg-white px-3 py-2 rounded-xl"
-          >
-            Manual
-          </button>
-          <button
-            onClick={generateNarrative}
-            className="text-xs font-bold text-white bg-emerald-600 px-4 py-2 rounded-xl"
-          >
-            AI Narasi →
-          </button>
-        </div>
-      ) : currentStep < 9 ? (
-        <button
-          onClick={() => setCurrentStep((prev) => prev + 1)}
-          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
-        >
-          Lanjutkan →
-        </button>
-      ) : null}
-    </div>
-  ) : null;
-
   // --- FILTER & SEARCH UNTUK STEP 1 (RIWAYAT UNIT TERUPLOAD) ---
+  // WAJIB berada di atas semua conditional return agar urutan React Hooks selalu konsisten!
   const sourceAvailableYears = useMemo(() => {
     const yrs = new Set<string>();
     inspectionsList.forEach((insp) => {
@@ -944,6 +863,102 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
     });
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   }, [filteredInspections]);
+
+  if (typeCode === 'IPP' && selectedInspection && currentStep >= 2) {
+    return (
+      <IppReportWizard
+        key={`IPP_${selectedInspection?.id || 'none'}_${reportId || 'new'}`}
+        selectedInspection={selectedInspection}
+        reportId={reportId}
+        initialReportData={loadedReportData}
+        onChangeSource={() => setCurrentStep(1)}
+        onClose={onClose}
+      />
+    );
+  }
+
+  if (typeCode === 'IL' && selectedInspection && currentStep >= 2) {
+    return (
+      <IlReportWizard
+        key={`IL_${selectedInspection?.id || 'none'}_${reportId || 'new'}`}
+        selectedInspection={selectedInspection}
+        reportId={reportId}
+        initialReportData={loadedReportData}
+        onChangeSource={() => setCurrentStep(1)}
+        onClose={onClose}
+      />
+    );
+  }
+
+  const genericHeaderNode = (
+    <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center gap-3 min-w-0">
+        <button onClick={onClose} className="text-gray-500 hover:text-gray-700 font-bold text-xs">
+          ❌ Batal
+        </button>
+        <span className="h-4 w-[1px] bg-gray-200" />
+        <span className="text-xs font-bold text-gray-700 truncate">
+          Step {currentStep} / 9:{' '}
+          {currentStep === 2
+            ? 'Data Umum'
+            : currentStep === 3
+            ? 'Data Teknis'
+            : currentStep === 4
+            ? 'Visual Checklist'
+            : currentStep === 5
+            ? 'Data Pengujian'
+            : currentStep === 6
+            ? 'Hasil Formula'
+            : currentStep === 7
+            ? 'AI Narrative'
+            : currentStep === 8
+            ? 'Foto & Lampiran'
+            : 'Review & Generate'}
+        </span>
+      </div>
+    </div>
+  );
+
+  const genericFooterNode = !isGenerating && !genLink ? (
+    <div className="flex justify-between gap-2">
+      <button
+        onClick={() => setCurrentStep((prev) => prev - 1)}
+        className="text-xs font-bold text-gray-600 border border-gray-200 bg-white px-4 py-2 rounded-xl hover:bg-gray-50"
+      >
+        ← Kembali
+      </button>
+      {currentStep === 5 ? (
+        <button
+          onClick={handleProceedToCalculations}
+          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
+        >
+          Uji &amp; Hitung K3 →
+        </button>
+      ) : currentStep === 6 ? (
+        <div className="flex gap-2">
+          <button
+            onClick={skipToManualNarrative}
+            className="text-xs font-bold text-gray-700 border border-gray-200 bg-white px-3 py-2 rounded-xl"
+          >
+            Manual
+          </button>
+          <button
+            onClick={generateNarrative}
+            className="text-xs font-bold text-white bg-emerald-600 px-4 py-2 rounded-xl"
+          >
+            AI Narasi →
+          </button>
+        </div>
+      ) : currentStep < 9 ? (
+        <button
+          onClick={() => setCurrentStep((prev) => prev + 1)}
+          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
+        >
+          Lanjutkan →
+        </button>
+      ) : null}
+    </div>
+  ) : null;
 
   const hasSourceFilters =
     sourceSearch.trim() !== '' ||
