@@ -3,6 +3,11 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 import { db } from '../../db/db';
 import { getApiBaseUrl } from '../../config';
 import { parseApiJson } from '../../utils/reportHelpers';
+import {
+  getActiveReportRecovery,
+  clearActiveReportRecovery,
+  type ActiveReportRecovery,
+} from '../../utils/reportAutoSave';
 
 interface ReportDashboardProps {
   onNewReport: () => void;
@@ -41,6 +46,29 @@ export function ReportDashboard({ onNewReport, onInstantReport, onEditReport }: 
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [recoverySession, setRecoverySession] = useState<ActiveReportRecovery | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const rec = getActiveReportRecovery();
+    if (!rec) return;
+    db.reports
+      .get(rec.reportId)
+      .then((found) => {
+        if (cancelled) return;
+        if (found) {
+          setRecoverySession(rec);
+        } else {
+          clearActiveReportRecovery();
+        }
+      })
+      .catch(() => {
+        // Ignore IDB read errors on startup
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Filter & UX states (siap skala ratusan laporan lintas tahun 2026 -> 2027+)
   const [viewMode, setViewMode] = useState<'byMonth' | 'byClient'>('byMonth');
@@ -535,6 +563,51 @@ export function ReportDashboard({ onNewReport, onInstantReport, onEditReport }: 
           </div>
         </div>
       </div>
+
+      {recoverySession && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="px-2 py-0.5 rounded-md bg-amber-200/80 text-amber-900 text-[10px] font-extrabold uppercase">
+                Pemulihan Otomatis
+              </span>
+              <span className="text-[11px] font-bold text-amber-800">
+                {recoverySession.typeCode} • Langkah {recoverySession.step}
+              </span>
+            </div>
+            <p className="text-xs font-extrabold text-gray-900 truncate">
+              {recoverySession.companyName || 'Draf Laporan Belum Bernama'}
+            </p>
+            <p className="text-[11px] text-amber-800">
+              Terakhir tersimpan otomatis pukul{' '}
+              {new Date(recoverySession.updatedAt).toLocaleTimeString('id-ID', {
+                hour: '2-digit',
+                minute: '2-digit',
+              })}
+              . Lanjutkan dari posisi terakhir?
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                clearActiveReportRecovery();
+                setRecoverySession(null);
+              }}
+              className="px-3 py-2 rounded-xl bg-white border border-amber-200 text-amber-900 text-xs font-bold hover:bg-amber-100"
+            >
+              Abaikan
+            </button>
+            <button
+              type="button"
+              onClick={() => onEditReport(recoverySession.reportId)}
+              className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-extrabold hover:bg-amber-700 shadow-sm"
+            >
+              ▶ Lanjutkan Laporan
+            </button>
+          </div>
+        </div>
+      )}
 
       {syncMessage && (
         <div

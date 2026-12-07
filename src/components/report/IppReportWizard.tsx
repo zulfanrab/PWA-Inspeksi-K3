@@ -25,6 +25,10 @@ import {
   appendUnitIfMissing,
 } from '../../utils/symbolFormatter';
 import {
+  useReportAutoSave,
+  clearActiveReportRecovery,
+} from '../../utils/reportAutoSave';
+import {
   loadClientAutoFillCatalog,
   suggestLocalReportNumber,
   getLastInspectorId,
@@ -92,7 +96,10 @@ export function IppReportWizard({
   onChangeSource,
   onClose,
 }: IppReportWizardProps) {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(() => {
+    const ls = Number(initialReportData?.lastStep);
+    return ls === 2 || ls === 3 || ls === 4 ? (ls as 1 | 2 | 3 | 4) : 1;
+  });
   const [showOcrModal, setShowOcrModal] = useState(false);
   const config = getConfigByCode('IPP');
   const apiBase = getApiBaseUrl();
@@ -107,9 +114,8 @@ export function IppReportWizard({
         setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : prev));
         return true;
       }
-      if (confirm('Tutup wizard laporan IPP? Perubahan yang belum disimpan akan hilang.')) {
-        onClose();
-      }
+      clearActiveReportRecovery();
+      onClose();
       return true;
     });
     return unregister;
@@ -147,9 +153,7 @@ export function IppReportWizard({
     initialReportData?.reportNumber || ''
   );
   const [autoNumberLoading, setAutoNumberLoading] = useState(false);
-  const [savedReportId, setSavedReportId] = useState<number | null>(reportId);
   const [draftSaving, setDraftSaving] = useState(false);
-  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const showNotice = (type: 'success' | 'info' | 'error', text: string) => {
@@ -378,12 +382,12 @@ export function IppReportWizard({
       return;
     }
     const found = clientCatalog.find((c) => c.name.toLowerCase() === cleanName);
-    if (found?.lastIppReport && found.lastIppReport.id !== savedReportId) {
+    if (found?.lastIppReport && found.lastIppReport.id !== reportId) {
       setMatchedPrevIpp(found.lastIppReport);
     } else {
       setMatchedPrevIpp(null);
     }
-  }, [formData.companyName, clientCatalog, savedReportId]);
+  }, [formData.companyName, clientCatalog, reportId]);
 
   const filteredClientSuggestions = useMemo(() => {
     const q = String(formData.companyName || '').trim().toLowerCase();
@@ -1036,106 +1040,158 @@ export function IppReportWizard({
     }
   };
 
-  // --- SIMPAN DRAF LOKAL KAPAN SAJA ---
+  const buildIppDraftPayload = () => {
+    const calcResult = FormulaEngine.calculate('IPP', formData);
+    const gridSelected = getOrderedDocPhotos(photos);
+    const savedGrid = gridSelected.map((p) => ({
+      sourceId: p.id,
+      fileName: p.fileName,
+      driveFileId: p.driveFileId,
+      caption: p.caption || '',
+      dataUrl: p.dataUrl || '',
+    }));
+    const jointItem = getJointDocPhoto(photos);
+    const nowIso = new Date().toISOString();
+    const cloudId =
+      initialReportData?.cloudId ||
+      `IPP_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`;
+
+    return {
+      cloudId,
+      inspectionId: selectedInspection?.id || '',
+      reportNumber: reportNumber.trim(),
+      inspectionTypeCode: 'IPP',
+      configVersion: '2.0.0',
+      lastStep: step,
+      status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
+      docxDriveFileId: initialReportData?.docxDriveFileId || '',
+      pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
+      driveFileId: initialReportData?.driveFileId || '',
+      createdAt: initialReportData?.createdAt || nowIso,
+      generalData: {
+        companyName: formData.companyName || '',
+        companyAddress: formData.companyAddress || '',
+        inspectionDate: formData.inspectionDate || '',
+        reportDate: formData.reportDate || '',
+        inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
+        inspectorName: selectedInspector?.name || '',
+        inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
+        inspectorRegNumber: selectedInspector?.regNumber || '',
+        inspectorCertNumber: selectedInspector?.regNumber || '',
+        skpAhliImage: selectedInspector?.skpImageDataUrl || '',
+        skpPerusahaanImage: companySkpImage || '',
+      },
+      technicalData: {
+        ...formData,
+        driveFolderId: selectedInspection?.driveFolderId || '',
+        groundingPoints: groundingPoints.map((g, idx) => ({
+          no: idx + 1,
+          pointName: g.pointName?.trim() || `Titik ${idx + 1}`,
+          resistanceValue: g.resistanceValue?.trim() || '-',
+          pointRemarks: g.pointRemarks?.trim() || '-',
+        })),
+      },
+      checklistData: {
+        configVersion: '2.0.0',
+        checklistSections: checklistBuilt.checklistSections,
+        continuityItems: checklistBuilt.continuityItems,
+        components: checklistBuilt.componentsForDb,
+        continuity: checklistBuilt.continuityItems,
+        overallResult: groundingEval.pass ? 'LAIK' : 'PERLU_PERBAIKAN',
+      },
+      formulaResults: calcResult,
+      aiNarrative: {
+        sections: {
+          visualSummary: visualSummary || '',
+          measurementSummary: measurementSummary || '',
+          conclusion: conclusion || '',
+          recommendations: recommendations || '',
+          executiveSummary: visualSummary || '',
+          findingsNarrative: visualSummary || '',
+          testResultsNarrative: measurementSummary || '',
+        },
+      },
+      photoDocumentation: {
+        photos: savedGrid,
+        jointPhoto: jointItem?.dataUrl || '',
+        ...buildPhotoSelectionMeta(photos),
+      },
+      bapAttachments: bapAttachments.map((att) => ({
+        image: att.dataUrl,
+        sourceFileName: att.sourceFileName,
+        pageNumber: att.pageNumber,
+      })),
+      extraAttachments: extraAttachments.map((att) => ({
+        image: att.dataUrl,
+        sourceFileName: att.sourceFileName,
+        pageNumber: att.pageNumber,
+      })),
+      updatedAt: nowIso,
+    };
+  };
+
+  const autoSaveSignature = useMemo(
+    () =>
+      JSON.stringify({
+        step,
+        reportNumber,
+        selectedInspectorId,
+        hasCompanySkp: companySkpImage.length,
+        formData,
+        groundingPoints,
+        checklistResults,
+        checklistRemarks,
+        visualSummary,
+        measurementSummary,
+        conclusion,
+        recommendations,
+        photosMeta: photos.map((p) => `${p.id}:${p.selectionOrder}:${p.isJointPhoto}:${p.caption}`),
+        bapMeta: bapAttachments.map((a) => `${a.id}:${a.pageNumber}`),
+        extraMeta: extraAttachments.map((a) => `${a.id}:${a.pageNumber}`),
+      }),
+    [
+      step,
+      reportNumber,
+      selectedInspectorId,
+      companySkpImage.length,
+      formData,
+      groundingPoints,
+      checklistResults,
+      checklistRemarks,
+      visualSummary,
+      measurementSummary,
+      conclusion,
+      recommendations,
+      photos,
+      bapAttachments,
+      extraAttachments,
+    ]
+  );
+
+  const {
+    savedReportId,
+    syncSavedReportId,
+    autoSaveStatus,
+    lastSavedAt,
+    saveNow,
+  } = useReportAutoSave({
+    typeCode: 'IPP',
+    initialReportId: reportId,
+    step,
+    companyName: formData.companyName || '',
+    changeSignature: autoSaveSignature,
+    buildPayload: buildIppDraftPayload,
+    disabled: exportingFormat !== null,
+  });
+
+  // --- SIMPAN DRAF LOKAL MANUAL ---
   const handleSaveDraft = async () => {
     setDraftSaving(true);
     try {
-      const calcResult = FormulaEngine.calculate('IPP', formData);
-      const gridSelected = getOrderedDocPhotos(photos);
-      const savedGrid = gridSelected.map((p) => ({
-        sourceId: p.id,
-        fileName: p.fileName,
-        driveFileId: p.driveFileId,
-        caption: p.caption || '',
-        dataUrl: p.dataUrl || '',
-      }));
-      const jointItem = getJointDocPhoto(photos);
-      const nowIso = new Date().toISOString();
-      const cloudId =
-        initialReportData?.cloudId ||
-        `IPP_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`;
-
-      const draftPayload = {
-        cloudId,
-        inspectionId: selectedInspection?.id || '',
-        reportNumber: reportNumber.trim(),
-        inspectionTypeCode: 'IPP',
-        configVersion: '2.0.0',
-        status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
-        docxDriveFileId: initialReportData?.docxDriveFileId || '',
-        pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
-        driveFileId: initialReportData?.driveFileId || '',
-        createdAt: initialReportData?.createdAt || nowIso,
-        generalData: {
-          companyName: formData.companyName || '',
-          companyAddress: formData.companyAddress || '',
-          inspectionDate: formData.inspectionDate || '',
-          reportDate: formData.reportDate || '',
-          inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
-          inspectorName: selectedInspector?.name || '',
-          inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
-          inspectorRegNumber: selectedInspector?.regNumber || '',
-          inspectorCertNumber: selectedInspector?.regNumber || '',
-          skpAhliImage: selectedInspector?.skpImageDataUrl || '',
-          skpPerusahaanImage: companySkpImage || '',
-        },
-        technicalData: {
-          ...formData,
-          driveFolderId: selectedInspection?.driveFolderId || '',
-          groundingPoints: groundingPoints.map((g, idx) => ({
-            no: idx + 1,
-            pointName: g.pointName?.trim() || `Titik ${idx + 1}`,
-            resistanceValue: g.resistanceValue?.trim() || '-',
-            pointRemarks: g.pointRemarks?.trim() || '-',
-          })),
-        },
-        checklistData: {
-          configVersion: '2.0.0',
-          checklistSections: checklistBuilt.checklistSections,
-          continuityItems: checklistBuilt.continuityItems,
-          components: checklistBuilt.componentsForDb,
-          continuity: checklistBuilt.continuityItems,
-          overallResult: groundingEval.pass ? 'LAIK' : 'PERLU_PERBAIKAN',
-        },
-        formulaResults: calcResult,
-        aiNarrative: {
-          sections: {
-            visualSummary: visualSummary || '',
-            measurementSummary: measurementSummary || '',
-            conclusion: conclusion || '',
-            recommendations: recommendations || '',
-            executiveSummary: visualSummary || '',
-            findingsNarrative: visualSummary || '',
-            testResultsNarrative: measurementSummary || '',
-          },
-        },
-        photoDocumentation: {
-          photos: savedGrid,
-          jointPhoto: jointItem?.dataUrl || '',
-          ...buildPhotoSelectionMeta(photos),
-        },
-        bapAttachments: bapAttachments.map((att) => ({
-          image: att.dataUrl,
-          sourceFileName: att.sourceFileName,
-          pageNumber: att.pageNumber,
-        })),
-        extraAttachments: extraAttachments.map((att) => ({
-          image: att.dataUrl,
-          sourceFileName: att.sourceFileName,
-          pageNumber: att.pageNumber,
-        })),
-        updatedAt: nowIso,
-      };
-
-      if (savedReportId) {
-        await db.reports.put({ ...draftPayload, id: savedReportId });
-      } else {
-        const newId = await db.reports.add(draftPayload);
-        setSavedReportId(Number(newId));
+      const id = await saveNow();
+      if (id) {
+        showNotice('success', `Draf laporan tersimpan (${new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}).`);
       }
-      const timeLabel = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
-      setLastSavedAt(timeLabel);
-      showNotice('success', `Draf laporan tersimpan (${timeLabel}). Anda bisa melanjutkan kapan saja dari Dashboard.`);
     } catch (err: any) {
       showNotice('error', `Gagal menyimpan draf: ${err.message}`);
     } finally {
@@ -1324,7 +1380,7 @@ export function IppReportWizard({
         localId = savedReportId;
       } else {
         localId = Number(await db.reports.add(reportPayload));
-        setSavedReportId(localId);
+        syncSavedReportId(localId);
       }
 
       const requestBody = { reportId: localId, reportData: reportPayload };
@@ -1506,14 +1562,12 @@ export function IppReportWizard({
     extraAttachments,
   ]);
 
-  const handleSafeClose = () => {
-    if (lastSavedAt || exportResult) {
-      onClose();
-      return;
+  const handleSafeClose = async () => {
+    if (autoSaveStatus === 'pending') {
+      await saveNow();
     }
-    if (confirm('Tutup wizard laporan IPP? Klik "Simpan Draf" dulu bila ingin menyimpan isian Anda.')) {
-      onClose();
-    }
+    clearActiveReportRecovery();
+    onClose();
   };
 
   const stepStatus = useMemo(() => {
@@ -1545,7 +1599,8 @@ export function IppReportWizard({
               <button
                 type="button"
                 onClick={() => {
-                  if (confirm('Ganti sumber inspeksi? Simpan draf dulu bila perlu.')) {
+                  if (confirm('Ganti sumber inspeksi? Draf saat ini sudah tersimpan otomatis.')) {
+                    clearActiveReportRecovery();
                     onChangeSource();
                   }
                 }}
@@ -1554,8 +1609,14 @@ export function IppReportWizard({
                 ↻ Ganti Sumber
               </button>
             )}
-            {lastSavedAt && (
-              <span className="text-[10px] font-bold text-emerald-700">✓ Draf {lastSavedAt}</span>
+            {autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
+              <span className="text-[10px] font-bold text-amber-600">⏳ Menyimpan otomatis...</span>
+            ) : autoSaveStatus === 'error' ? (
+              <span className="text-[10px] font-bold text-red-600">⚠️ Gagal auto-save</span>
+            ) : lastSavedAt ? (
+              <span className="text-[10px] font-bold text-emerald-700">☁️ Tersimpan otomatis • {lastSavedAt}</span>
+            ) : (
+              <span className="text-[10px] font-semibold text-gray-400">Auto-save aktif</span>
             )}
           </div>
         </div>

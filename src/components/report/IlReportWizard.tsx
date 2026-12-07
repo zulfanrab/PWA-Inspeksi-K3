@@ -1,5 +1,5 @@
 // src/components/report/IlReportWizard.tsx
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   db,
   InspectorRepository,
@@ -19,6 +19,7 @@ import { ImageCompressor } from '../../engines/ImageCompressor';
 import { compressFileToDataUrl } from '../../utils/photoCompressor';
 import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
+import { useReportAutoSave, clearActiveReportRecovery } from '../../utils/reportAutoSave';
 import {
   parseApiJson,
   formatTanggalHuruf,
@@ -144,9 +145,13 @@ export function IlReportWizard({
   onChangeSource,
   onClose,
 }: IlReportWizardProps) {
-  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(() => {
+    const savedStep = Number(initialReportData?.lastStep);
+    return savedStep === 2 || savedStep === 3 || savedStep === 4 ? savedStep : 1;
+  });
   const [showOcrModal, setShowOcrModal] = useState(false);
   const [showPuilTableModal, setShowPuilTableModal] = useState(false);
+  const handleSafeCloseRef = useRef<(() => void) | null>(null);
   const config = getConfigByCode('IL');
   const apiBase = getApiBaseUrl();
 
@@ -164,7 +169,10 @@ export function IlReportWizard({
         setStep((prev) => (prev > 1 ? ((prev - 1) as 1 | 2 | 3 | 4) : prev));
         return true;
       }
-      if (confirm('Tutup wizard laporan Instalasi Listrik? Perubahan yang belum disimpan akan hilang.')) {
+      if (handleSafeCloseRef.current) {
+        handleSafeCloseRef.current();
+      } else {
+        clearActiveReportRecovery();
         onClose();
       }
       return true;
@@ -209,9 +217,11 @@ export function IlReportWizard({
   });
   const [reportNumber, setReportNumber] = useState<string>(initialReportData?.reportNumber || '');
   const [autoNumberLoading, setAutoNumberLoading] = useState(false);
-  const [savedReportId, setSavedReportId] = useState<number | null>(reportId);
   const [draftSaving, setDraftSaving] = useState(false);
-  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const cloudIdRef = useRef<string>(
+    initialReportData?.cloudId ||
+      `IL_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`
+  );
   const [uiNotice, setUiNotice] = useState<{ type: 'success' | 'info' | 'error'; text: string } | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const showNotice = (type: 'success' | 'info' | 'error', text: string) => {
@@ -489,20 +499,6 @@ export function IlReportWizard({
       cancelled = true;
     };
   }, [apiBase, initialReportData]);
-
-  useEffect(() => {
-    const cleanName = String(formData.companyName || '').trim().toLowerCase();
-    if (!cleanName || clientCatalog.length === 0) {
-      setMatchedPrevIl(null);
-      return;
-    }
-    const found = clientCatalog.find((c) => c.name.toLowerCase() === cleanName);
-    if (found?.lastIlReport && found.lastIlReport.id !== savedReportId) {
-      setMatchedPrevIl(found.lastIlReport);
-    } else {
-      setMatchedPrevIl(null);
-    }
-  }, [formData.companyName, clientCatalog, savedReportId]);
 
   const filteredClientSuggestions = useMemo(() => {
     const q = String(formData.companyName || '').trim().toLowerCase();
@@ -1112,136 +1108,6 @@ export function IlReportWizard({
     }
   };
 
-  // --- SIMPAN DRAF LOKAL KAPAN SAJA ---
-  const handleSaveDraft = async () => {
-    setDraftSaving(true);
-    try {
-      const calcResult = FormulaEngine.calculate('IL', formData);
-      const gridSelected = getOrderedDocPhotos(photos);
-      const savedGrid = gridSelected.map((p) => ({
-        sourceId: p.id,
-        fileName: p.fileName,
-        driveFileId: p.driveFileId,
-        caption: p.caption || '',
-        dataUrl: p.dataUrl || '',
-      }));
-      const jointItem = getJointDocPhoto(photos);
-      const nowIso = new Date().toISOString();
-      const cloudId =
-        initialReportData?.cloudId ||
-        `IL_${selectedInspection?.id || 'instant'}_${Date.now().toString(36)}`;
-      const allSafe =
-        analysis.khaPass &&
-        (analysis.kapasitasProteksiNum <= 0 || analysis.proteksiPass) &&
-        analysis.unbalancePass &&
-        analysis.groundingPass &&
-        checklistFaults.length === 0;
-
-      const draftPayload = {
-        cloudId,
-        inspectionId: selectedInspection?.id || '',
-        reportNumber: reportNumber.trim(),
-        inspectionTypeCode: 'IL',
-        configVersion: '2.0.0',
-        status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
-        docxDriveFileId: initialReportData?.docxDriveFileId || '',
-        pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
-        driveFileId: initialReportData?.driveFileId || '',
-        createdAt: initialReportData?.createdAt || nowIso,
-        generalData: {
-          companyName: formData.companyName || '',
-          companyAddress: formData.companyAddress || '',
-          inspectionDate: formData.inspectionDate || '',
-          reportDate: formData.reportDate || '',
-          inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
-          inspectorName: selectedInspector?.name || '',
-          inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
-          inspectorRegNumber: selectedInspector?.regNumber || '',
-          inspectorCertNumber: selectedInspector?.regNumber || '',
-          skpAhliImage: selectedInspector?.skpImageDataUrl || '',
-          skpPerusahaanImage: companySkpImage || '',
-        },
-        technicalData: {
-          ...formData,
-          driveFolderId: selectedInspection?.driveFolderId || '',
-          dayaAktifKw: analysis.dayaAktifKw,
-          dayaAktifWatt: analysis.dayaAktifWatt,
-          inDenominatorExpr: analysis.inDenominatorExpr,
-          inDenominatorVal: analysis.inDenominatorVal,
-          arusNominal: analysis.arusNominal,
-          khaHitung: analysis.khaHitung,
-          khaKabel: analysis.khaKabel,
-          khaConclusion: analysis.khaConclusion,
-          ratingCbHitung: analysis.ratingCbHitung,
-          kapasitasProteksi: analysis.kapasitasProteksi,
-          proteksiConclusion: analysis.proteksiConclusion,
-          arusR: analysis.arusR,
-          arusS: analysis.arusS,
-          arusT: analysis.arusT,
-          arusTotal: analysis.arusTotal,
-          arusRataRata: analysis.arusRataRata,
-          rasioA: analysis.rasioA,
-          rasioB: analysis.rasioB,
-          rasioC: analysis.rasioC,
-          devA: analysis.devA,
-          devB: analysis.devB,
-          devC: analysis.devC,
-          devTotal: analysis.devTotal,
-          unbalancePercent: analysis.unbalancePercent,
-          unbalanceConclusion: analysis.unbalanceConclusion,
-        },
-        checklistData: {
-          configVersion: '2.0.0',
-          checklistSections: checklistBuilt.checklistSections,
-          components: checklistBuilt.componentsForDb,
-          overallResult: allSafe ? 'LAIK' : 'PERLU_PERBAIKAN',
-        },
-        formulaResults: calcResult,
-        aiNarrative: {
-          sections: {
-            visualSummary: visualSummary || '',
-            testingSummary: testingSummary || '',
-            conclusion: conclusion || '',
-            recommendations: recommendations || '',
-            closingNote: closingNote || '',
-            executiveSummary: visualSummary || '',
-            testResultsNarrative: testingSummary || '',
-          },
-        },
-        photoDocumentation: {
-          photos: savedGrid,
-          jointPhoto: jointItem?.dataUrl || '',
-          ...buildPhotoSelectionMeta(photos),
-        },
-        bapAttachments: bapAttachments.map((att) => ({
-          image: att.dataUrl,
-          sourceFileName: att.sourceFileName,
-          pageNumber: att.pageNumber,
-        })),
-        extraAttachments: extraAttachments.map((att) => ({
-          image: att.dataUrl,
-          sourceFileName: att.sourceFileName,
-          pageNumber: att.pageNumber,
-        })),
-        updatedAt: nowIso,
-      };
-
-      if (savedReportId) {
-        await db.reports.put({ ...draftPayload, id: savedReportId });
-      } else {
-        const newId = await db.reports.add(draftPayload);
-        setSavedReportId(Number(newId));
-      }
-      const timeLabel = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
-      setLastSavedAt(timeLabel);
-      showNotice('success', `Draf laporan IL tersimpan (${timeLabel}).`);
-    } catch (err: any) {
-      showNotice('error', `Gagal menyimpan draf: ${err.message}`);
-    } finally {
-      setDraftSaving(false);
-    }
-  };
-
   // --- EXPORT WORD / PDF ---
   const handleExport = async (format: 'docx' | 'pdf') => {
     if (!reportNumber.trim()) {
@@ -1434,7 +1300,7 @@ export function IlReportWizard({
         localId = savedReportId;
       } else {
         localId = Number(await db.reports.add(reportPayload));
-        setSavedReportId(localId);
+        syncSavedReportId(localId);
       }
 
       const requestBody = { reportId: localId, reportData: reportPayload };
@@ -1622,14 +1488,228 @@ export function IlReportWizard({
     extraAttachments,
   ]);
 
-  const handleSafeClose = () => {
-    if (lastSavedAt || exportResult) {
-      onClose();
+  const buildIlDraftPayload = useCallback(() => {
+    const calcResult = FormulaEngine.calculate('IL', formData);
+    const gridSelected = getOrderedDocPhotos(photos);
+    const savedGrid = gridSelected.map((p) => ({
+      sourceId: p.id,
+      fileName: p.fileName,
+      driveFileId: p.driveFileId,
+      caption: p.caption || '',
+      dataUrl: p.dataUrl || '',
+    }));
+    const jointItem = getJointDocPhoto(photos);
+    const nowIso = new Date().toISOString();
+    const allSafe =
+      analysis.khaPass &&
+      (analysis.kapasitasProteksiNum <= 0 || analysis.proteksiPass) &&
+      analysis.unbalancePass &&
+      analysis.groundingPass &&
+      checklistFaults.length === 0;
+
+    return {
+      cloudId: cloudIdRef.current,
+      inspectionId: selectedInspection?.id || '',
+      reportNumber: reportNumber.trim(),
+      inspectionTypeCode: 'IL',
+      configVersion: '2.0.0',
+      status: initialReportData?.status === 'completed' ? 'completed' : 'draft',
+      lastStep: step,
+      docxDriveFileId: initialReportData?.docxDriveFileId || '',
+      pdfDriveFileId: initialReportData?.pdfDriveFileId || '',
+      driveFileId: initialReportData?.driveFileId || '',
+      createdAt: initialReportData?.createdAt || nowIso,
+      generalData: {
+        companyName: formData.companyName || '',
+        companyAddress: formData.companyAddress || '',
+        inspectionDate: formData.inspectionDate || '',
+        reportDate: formData.reportDate || '',
+        inspectorCompany: 'PT. AKSARA RIKSA PERDANA',
+        inspectorName: selectedInspector?.name || '',
+        inspectorField: selectedInspector?.field || 'Ahli Keselamatan dan Kesehatan Kerja Bidang Listrik',
+        inspectorRegNumber: selectedInspector?.regNumber || '',
+        inspectorCertNumber: selectedInspector?.regNumber || '',
+        skpAhliImage: selectedInspector?.skpImageDataUrl || '',
+        skpPerusahaanImage: companySkpImage || '',
+      },
+      technicalData: {
+        ...formData,
+        driveFolderId: selectedInspection?.driveFolderId || '',
+        dayaAktifKw: analysis.dayaAktifKw,
+        dayaAktifWatt: analysis.dayaAktifWatt,
+        inDenominatorExpr: analysis.inDenominatorExpr,
+        inDenominatorVal: analysis.inDenominatorVal,
+        arusNominal: analysis.arusNominal,
+        khaHitung: analysis.khaHitung,
+        khaKabel: analysis.khaKabel,
+        khaConclusion: analysis.khaConclusion,
+        ratingCbHitung: analysis.ratingCbHitung,
+        kapasitasProteksi: analysis.kapasitasProteksi,
+        proteksiConclusion: analysis.proteksiConclusion,
+        arusR: analysis.arusR,
+        arusS: analysis.arusS,
+        arusT: analysis.arusT,
+        arusTotal: analysis.arusTotal,
+        arusRataRata: analysis.arusRataRata,
+        rasioA: analysis.rasioA,
+        rasioB: analysis.rasioB,
+        rasioC: analysis.rasioC,
+        devA: analysis.devA,
+        devB: analysis.devB,
+        devC: analysis.devC,
+        devTotal: analysis.devTotal,
+        unbalancePercent: analysis.unbalancePercent,
+        unbalanceConclusion: analysis.unbalanceConclusion,
+      },
+      checklistData: {
+        configVersion: '2.0.0',
+        checklistSections: checklistBuilt.checklistSections,
+        components: checklistBuilt.componentsForDb,
+        overallResult: allSafe ? 'LAIK' : 'PERLU_PERBAIKAN',
+      },
+      formulaResults: calcResult,
+      aiNarrative: {
+        sections: {
+          visualSummary: visualSummary || '',
+          testingSummary: testingSummary || '',
+          conclusion: conclusion || '',
+          recommendations: recommendations || '',
+          closingNote: closingNote || '',
+          executiveSummary: visualSummary || '',
+          testResultsNarrative: testingSummary || '',
+        },
+      },
+      photoDocumentation: {
+        photos: savedGrid,
+        jointPhoto: jointItem?.dataUrl || '',
+        ...buildPhotoSelectionMeta(photos),
+      },
+      bapAttachments: bapAttachments.map((att) => ({
+        image: att.dataUrl,
+        sourceFileName: att.sourceFileName,
+        pageNumber: att.pageNumber,
+      })),
+      extraAttachments: extraAttachments.map((att) => ({
+        image: att.dataUrl,
+        sourceFileName: att.sourceFileName,
+        pageNumber: att.pageNumber,
+      })),
+      updatedAt: nowIso,
+    };
+  }, [
+    formData,
+    photos,
+    analysis,
+    checklistFaults.length,
+    selectedInspection,
+    reportNumber,
+    initialReportData,
+    step,
+    selectedInspector,
+    companySkpImage,
+    checklistBuilt,
+    visualSummary,
+    testingSummary,
+    conclusion,
+    recommendations,
+    closingNote,
+    bapAttachments,
+    extraAttachments,
+  ]);
+
+  const autoSaveSignature = useMemo(() => {
+    return JSON.stringify({
+      step,
+      reportNumber,
+      formData,
+      checklistBuilt: checklistBuilt.componentsForDb,
+      inspectorId: selectedInspector?.id || '',
+      hasCompanySkp: Boolean(companySkpImage),
+      visualSummary,
+      testingSummary,
+      conclusion,
+      recommendations,
+      closingNote,
+      photosMeta: photos.map((p) => ({
+        id: p.id,
+        selectionOrder: p.selectionOrder || 0,
+        isJointPhoto: Boolean(p.isJointPhoto),
+        caption: p.caption || '',
+      })),
+      bapMeta: bapAttachments.map((a) => `${a.sourceFileName}:${a.pageNumber}`),
+      extraMeta: extraAttachments.map((a) => `${a.sourceFileName}:${a.pageNumber}`),
+    });
+  }, [
+    step,
+    reportNumber,
+    formData,
+    checklistBuilt.componentsForDb,
+    selectedInspector?.id,
+    companySkpImage,
+    visualSummary,
+    testingSummary,
+    conclusion,
+    recommendations,
+    closingNote,
+    photos,
+    bapAttachments,
+    extraAttachments,
+  ]);
+
+  const {
+    savedReportId,
+    syncSavedReportId,
+    autoSaveStatus,
+    lastSavedAt,
+    saveNow,
+  } = useReportAutoSave({
+    typeCode: 'IL',
+    initialReportId: reportId,
+    step,
+    companyName: String(formData.companyName || ''),
+    changeSignature: autoSaveSignature,
+    buildPayload: buildIlDraftPayload,
+  });
+
+  useEffect(() => {
+    const cleanName = String(formData.companyName || '').trim().toLowerCase();
+    if (!cleanName || clientCatalog.length === 0) {
+      setMatchedPrevIl(null);
       return;
     }
-    if (confirm('Tutup wizard laporan Instalasi Listrik? Klik "Simpan Draf" dulu bila ingin menyimpan isian Anda.')) {
-      onClose();
+    const found = clientCatalog.find((c) => c.name.toLowerCase() === cleanName);
+    if (found?.lastIlReport && found.lastIlReport.id !== savedReportId) {
+      setMatchedPrevIl(found.lastIlReport);
+    } else {
+      setMatchedPrevIl(null);
     }
+  }, [formData.companyName, clientCatalog, savedReportId]);
+
+  const handleSaveDraft = async () => {
+    setDraftSaving(true);
+    try {
+      const savedId = await saveNow();
+      if (savedId) {
+        const timeLabel = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' });
+        showNotice('success', `Draf laporan IL tersimpan (${timeLabel}).`);
+      } else {
+        showNotice('error', 'Gagal menyimpan draf laporan IL.');
+      }
+    } catch (err: any) {
+      showNotice('error', `Gagal menyimpan draf: ${err.message}`);
+    } finally {
+      setDraftSaving(false);
+    }
+  };
+
+  const handleSafeClose = async () => {
+    await saveNow();
+    clearActiveReportRecovery();
+    onClose();
+  };
+
+  handleSafeCloseRef.current = () => {
+    void handleSafeClose();
   };
 
   const stepStatus = useMemo(() => {
@@ -1660,29 +1740,39 @@ export function IlReportWizard({
             {onChangeSource && (
               <button
                 type="button"
-                onClick={() => {
-                  if (confirm('Ganti sumber inspeksi? Simpan draf dulu bila perlu.')) {
-                    onChangeSource();
-                  }
+                onClick={async () => {
+                  await saveNow();
+                  clearActiveReportRecovery();
+                  onChangeSource();
                 }}
                 className="text-[11px] font-semibold text-emerald-600 hover:underline"
               >
                 ↻ Ganti Sumber
               </button>
             )}
-            {lastSavedAt && (
-              <span className="text-[10px] font-bold text-emerald-700">✓ Draf {lastSavedAt}</span>
-            )}
+            {autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
+              <span className="text-[10px] font-bold text-amber-600">
+                ⏳ Menyimpan otomatis...
+              </span>
+            ) : autoSaveStatus === 'error' ? (
+              <span className="text-[10px] font-bold text-red-600">
+                ⚠️ Gagal auto-save
+              </span>
+            ) : lastSavedAt ? (
+              <span className="text-[10px] font-bold text-emerald-700">
+                ☁️ Tersimpan otomatis • {lastSavedAt}
+              </span>
+            ) : null}
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={handleSaveDraft}
-            disabled={draftSaving}
+            disabled={draftSaving || autoSaveStatus === 'saving'}
             className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
           >
-            {draftSaving ? '⏳' : '💾'} Draf
+            {draftSaving || autoSaveStatus === 'saving' ? '⏳' : '💾'} Draf
           </button>
           <button
             type="button"
@@ -1746,10 +1836,10 @@ export function IlReportWizard({
       <button
         type="button"
         onClick={handleSaveDraft}
-        disabled={draftSaving}
+        disabled={draftSaving || autoSaveStatus === 'saving'}
         className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-50 disabled:opacity-50"
       >
-        {draftSaving ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
+        {draftSaving || autoSaveStatus === 'saving' ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
       </button>
       {step < 4 ? (
         <button

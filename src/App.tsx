@@ -31,6 +31,7 @@ import {
   pushTemplatesToDrive,
 } from './services/syncService';
 import { GOOGLE_CONFIG, getGoogleRedirectUri, getApiBaseUrl } from './config';
+import { getActiveReportRecovery } from './utils/reportAutoSave';
 import { FormView } from './components/FormView';
 import { SyncHub } from './components/SyncHub';
 import { HistoryView } from './components/HistoryView';
@@ -521,7 +522,13 @@ export default function App() {
   const [currentUserEmail, setCurrentUserEmail] = useState<string>(() => localStorage.getItem('aksara_user_email') || '');
   const [currentUserName, setCurrentUserName] = useState<string>(() => localStorage.getItem('aksara_user_name') || '');
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => !!localStorage.getItem('aksara_user_email'));
-  const [selectedReportId, setSelectedReportId] = useState<number | null>(null);
+  const [selectedReportId, setSelectedReportId] = useState<number | null>(() => {
+    const initialView = screenStack[screenStack.length - 1];
+    if (initialView === 'REPORT_WIZARD') {
+      return getActiveReportRecovery()?.reportId ?? null;
+    }
+    return null;
+  });
   const [instantReportType, setInstantReportType] = useState<'IPP' | 'IL' | null>(null);
   const [roleChecked, setRoleChecked] = useState(false);
 
