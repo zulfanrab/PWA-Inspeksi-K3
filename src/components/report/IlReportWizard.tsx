@@ -20,6 +20,8 @@ import { compressFileToDataUrl } from '../../utils/photoCompressor';
 import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
 import { useReportAutoSave, clearActiveReportRecovery } from '../../utils/reportAutoSave';
+import { useReportHistory } from '../../utils/reportHistory';
+import { UndoRedoControls } from './UndoRedoControls';
 import {
   parseApiJson,
   formatTanggalHuruf,
@@ -1671,6 +1673,85 @@ export function IlReportWizard({
     buildPayload: buildIlDraftPayload,
   });
 
+  const historySignature = useMemo(
+    () =>
+      JSON.stringify({
+        reportNumber,
+        formData,
+        checklistResults,
+        editedTestingRows,
+        customCableTextEdited,
+        visualSummary,
+        testingSummary,
+        conclusion,
+        recommendations,
+        closingNote,
+        photoMeta: photos.map((p) => `${p.id}:${p.selectionOrder}:${p.isJointPhoto}:${p.caption}`),
+      }),
+    [
+      reportNumber,
+      formData,
+      checklistResults,
+      editedTestingRows,
+      customCableTextEdited,
+      visualSummary,
+      testingSummary,
+      conclusion,
+      recommendations,
+      closingNote,
+      photos,
+    ]
+  );
+
+  const { canUndo, canRedo, undo, redo } = useReportHistory({
+    signature: historySignature,
+    disableShortcuts: showOcrModal || showPuilTableModal,
+    getSnapshot: () => ({
+      reportNumber,
+      formData,
+      checklistResults,
+      editedTestingRows,
+      customCableTextEdited,
+      visualSummary,
+      testingSummary,
+      conclusion,
+      recommendations,
+      closingNote,
+      photoMeta: photos.map((p) => ({
+        id: p.id,
+        selectionOrder: p.selectionOrder || 0,
+        isJointPhoto: Boolean(p.isJointPhoto),
+        caption: p.caption || '',
+      })),
+    }),
+    applySnapshot: (snap) => {
+      setReportNumber(snap.reportNumber);
+      setFormData(snap.formData);
+      setChecklistResults(snap.checklistResults);
+      setEditedTestingRows(snap.editedTestingRows);
+      setCustomCableTextEdited(snap.customCableTextEdited);
+      setVisualSummary(snap.visualSummary);
+      setTestingSummary(snap.testingSummary);
+      setConclusion(snap.conclusion);
+      setRecommendations(snap.recommendations);
+      setClosingNote(snap.closingNote);
+      const metaMap = new Map(snap.photoMeta.map((m) => [m.id, m]));
+      setPhotos((prev) =>
+        prev.map((p) => {
+          const m = metaMap.get(p.id);
+          return m
+            ? {
+                ...p,
+                selectionOrder: m.selectionOrder,
+                isJointPhoto: m.isJointPhoto,
+                caption: m.caption,
+              }
+            : p;
+        })
+      );
+    },
+  });
+
   useEffect(() => {
     const cleanName = String(formData.companyName || '').trim().toLowerCase();
     if (!cleanName || clientCatalog.length === 0) {
@@ -1766,6 +1847,12 @@ export function IlReportWizard({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          <UndoRedoControls
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={undo}
+            onRedo={redo}
+          />
           <button
             type="button"
             onClick={handleSaveDraft}

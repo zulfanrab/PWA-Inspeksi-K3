@@ -28,6 +28,8 @@ import {
   useReportAutoSave,
   clearActiveReportRecovery,
 } from '../../utils/reportAutoSave';
+import { useReportHistory } from '../../utils/reportHistory';
+import { UndoRedoControls } from './UndoRedoControls';
 import {
   loadClientAutoFillCatalog,
   suggestLocalReportNumber,
@@ -1184,6 +1186,82 @@ export function IppReportWizard({
     disabled: exportingFormat !== null,
   });
 
+  const historySignature = useMemo(() => {
+    const { tahananPembumian: _tp, ...restForm } = formData;
+    return JSON.stringify({
+      reportNumber,
+      formData: restForm,
+      groundingPoints,
+      checklistResults,
+      checklistRemarks,
+      visualSummary,
+      measurementSummary,
+      conclusion,
+      recommendations,
+      photoMeta: photos.map((p) => `${p.id}:${p.selectionOrder}:${p.isJointPhoto}:${p.caption}`),
+    });
+  }, [
+    reportNumber,
+    formData,
+    groundingPoints,
+    checklistResults,
+    checklistRemarks,
+    visualSummary,
+    measurementSummary,
+    conclusion,
+    recommendations,
+    photos,
+  ]);
+
+  const { canUndo, canRedo, undo, redo } = useReportHistory({
+    signature: historySignature,
+    disableShortcuts: showOcrModal,
+    getSnapshot: () => ({
+      reportNumber,
+      formData,
+      groundingPoints,
+      checklistResults,
+      checklistRemarks,
+      editedRemarks,
+      visualSummary,
+      measurementSummary,
+      conclusion,
+      recommendations,
+      photoMeta: photos.map((p) => ({
+        id: p.id,
+        selectionOrder: p.selectionOrder || 0,
+        isJointPhoto: Boolean(p.isJointPhoto),
+        caption: p.caption || '',
+      })),
+    }),
+    applySnapshot: (snap) => {
+      setReportNumber(snap.reportNumber);
+      setFormData(snap.formData);
+      setGroundingPoints(snap.groundingPoints);
+      setChecklistResults(snap.checklistResults);
+      setChecklistRemarks(snap.checklistRemarks);
+      setEditedRemarks(snap.editedRemarks);
+      setVisualSummary(snap.visualSummary);
+      setMeasurementSummary(snap.measurementSummary);
+      setConclusion(snap.conclusion);
+      setRecommendations(snap.recommendations);
+      const metaMap = new Map(snap.photoMeta.map((m) => [m.id, m]));
+      setPhotos((prev) =>
+        prev.map((p) => {
+          const m = metaMap.get(p.id);
+          return m
+            ? {
+                ...p,
+                selectionOrder: m.selectionOrder,
+                isJointPhoto: m.isJointPhoto,
+                caption: m.caption,
+              }
+            : p;
+        })
+      );
+    },
+  });
+
   // --- SIMPAN DRAF LOKAL MANUAL ---
   const handleSaveDraft = async () => {
     setDraftSaving(true);
@@ -1621,6 +1699,12 @@ export function IppReportWizard({
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          <UndoRedoControls
+            canUndo={canUndo}
+            canRedo={canRedo}
+            onUndo={undo}
+            onRedo={redo}
+          />
           <button
             type="button"
             onClick={handleSaveDraft}
