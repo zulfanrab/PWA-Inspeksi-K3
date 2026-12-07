@@ -227,6 +227,33 @@ export function ReportDashboard({ onNewReport, onInstantReport, onEditReport }: 
     init();
   }, [loadLocalReports, syncFromCloud]);
 
+  const handleDuplicateReport = async (report: any) => {
+    const todayIso = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Jakarta' });
+    const typeCode = String(report.inspectionTypeCode || 'IPP').toUpperCase();
+    const { id: _oldId, ...rest } = report;
+    const cloned = {
+      ...rest,
+      cloudId: `${typeCode}_copy_${Date.now().toString(36)}`,
+      reportNumber: '',
+      status: 'draft',
+      lastStep: 1,
+      docxDriveFileId: '',
+      pdfDriveFileId: '',
+      driveFileId: '',
+      generatedFileId: '',
+      generalData: {
+        ...(report.generalData || {}),
+        inspectionDate: todayIso,
+        reportDate: todayIso,
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const newId = Number(await db.reports.add(cloned));
+    await loadLocalReports();
+    onEditReport(newId);
+  };
+
   const deleteReport = async (report: any) => {
     if (!confirm(`Hapus laporan "${report.generalData?.companyName || report.reportNumber || 'ini'}"?`)) return;
     await db.reports.delete(report.id);
@@ -443,6 +470,14 @@ export function ReportDashboard({ onNewReport, onInstantReport, onEditReport }: 
               className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-lg hover:bg-emerald-100 active:scale-95 transition-all"
             >
               ✏️ Edit
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDuplicateReport(report)}
+              title="Buat laporan baru dengan spesifikasi & data klien dari laporan ini"
+              className="text-xs font-bold text-slate-700 bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-lg hover:bg-slate-100 active:scale-95 transition-all"
+            >
+              📋 Duplikat
             </button>
             {docxId && (
               <a

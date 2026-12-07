@@ -10,13 +10,16 @@ import { getApiBaseUrl } from '../../config';
 import { registerBackInterceptor } from '../../utils/navigationGuard';
 import { IppReportWizard } from './IppReportWizard';
 import { IlReportWizard } from './IlReportWizard';
-import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
   type AttachmentPageItem,
 } from './AttachmentSectionCard';
-import { ReportWorkspaceLayout } from './preview/ReportWorkspaceLayout';
+import { PayloadMeterBar } from './PayloadMeterBar';
+import {
+  ReportWorkspaceLayout,
+  type ReportWorkspaceBottomNavContext,
+} from './preview/ReportWorkspaceLayout';
 import type { ReportPreviewData } from '../../utils/reportTemplatePayload';
 import {
   DocumentationPhotoPicker,
@@ -919,46 +922,77 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
     </div>
   );
 
-  const genericFooterNode = !isGenerating && !genLink ? (
-    <div className="flex justify-between gap-2">
-      <button
-        onClick={() => setCurrentStep((prev) => prev - 1)}
-        className="text-xs font-bold text-gray-600 border border-gray-200 bg-white px-4 py-2 rounded-xl hover:bg-gray-50"
-      >
-        ← Kembali
-      </button>
-      {currentStep === 5 ? (
+  const renderGenericFooter = (navCtx: ReportWorkspaceBottomNavContext) =>
+    !isGenerating && !genLink ? (
+      <div className="flex items-center justify-between gap-2">
         <button
-          onClick={handleProceedToCalculations}
-          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
+          type="button"
+          onClick={() => setCurrentStep((prev) => prev - 1)}
+          className="text-xs font-bold text-gray-600 border border-gray-200 bg-white px-3.5 py-2.5 rounded-xl hover:bg-gray-50"
         >
-          Uji &amp; Hitung K3 →
+          ← Kembali
         </button>
-      ) : currentStep === 6 ? (
-        <div className="flex gap-2">
+        {navCtx.isDesktop ? (
           <button
-            onClick={skipToManualNarrative}
-            className="text-xs font-bold text-gray-700 border border-gray-200 bg-white px-3 py-2 rounded-xl"
+            type="button"
+            onClick={navCtx.toggleDesktopPreview}
+            className={`px-3 py-2 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 transition-all ${
+              navCtx.showDesktopPreview
+                ? 'bg-slate-100 border-gray-200 text-gray-700 hover:bg-gray-200'
+                : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+            }`}
           >
-            Manual
+            <span>👁️</span>
+            <span>{navCtx.showDesktopPreview ? 'Tutup Preview' : 'Live Preview'}</span>
           </button>
+        ) : (
           <button
-            onClick={generateNarrative}
-            className="text-xs font-bold text-white bg-emerald-600 px-4 py-2 rounded-xl"
+            type="button"
+            onClick={navCtx.openPreview}
+            className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-all"
           >
-            AI Narasi →
+            <span>👁️</span>
+            <span>Preview</span>
           </button>
-        </div>
-      ) : currentStep < 9 ? (
-        <button
-          onClick={() => setCurrentStep((prev) => prev + 1)}
-          className="text-xs font-bold text-white bg-emerald-600 px-5 py-2 rounded-xl hover:bg-emerald-700"
-        >
-          Lanjutkan →
-        </button>
-      ) : null}
-    </div>
-  ) : null;
+        )}
+        {currentStep === 5 ? (
+          <button
+            type="button"
+            onClick={handleProceedToCalculations}
+            className="text-xs font-bold text-white bg-emerald-600 px-4 py-2.5 rounded-xl hover:bg-emerald-700"
+          >
+            Uji &amp; Hitung K3 →
+          </button>
+        ) : currentStep === 6 ? (
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={skipToManualNarrative}
+              className="text-xs font-bold text-gray-700 border border-gray-200 bg-white px-3 py-2 rounded-xl"
+            >
+              Manual
+            </button>
+            <button
+              type="button"
+              onClick={generateNarrative}
+              className="text-xs font-bold text-white bg-emerald-600 px-3.5 py-2 rounded-xl"
+            >
+              AI →
+            </button>
+          </div>
+        ) : currentStep < 9 ? (
+          <button
+            type="button"
+            onClick={() => setCurrentStep((prev) => prev + 1)}
+            className="text-xs font-bold text-white bg-emerald-600 px-4 py-2.5 rounded-xl hover:bg-emerald-700"
+          >
+            Lanjut →
+          </button>
+        ) : (
+          <span />
+        )}
+      </div>
+    ) : null;
 
   const hasSourceFilters =
     sourceSearch.trim() !== '' ||
@@ -1051,6 +1085,10 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
     };
 
     return (
+      <div
+        className="p-3 sm:p-0 min-h-screen sm:min-h-0"
+        style={{ paddingTop: 'max(12px, env(safe-area-inset-top, 0px))' }}
+      >
       <div className="bg-white text-gray-900 rounded-2xl border border-gray-200 shadow-sm max-w-4xl mx-auto overflow-hidden">
         <div className="bg-gray-50 border-b border-gray-100 px-4 py-3 flex items-center justify-between gap-2">
           <div className="flex items-center gap-3 min-w-0">
@@ -1369,6 +1407,7 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
           </button>
         </div>
       </div>
+      </div>
     );
   }
 
@@ -1376,7 +1415,8 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
     <ReportWorkspaceLayout
       previewData={genericPreviewData}
       stickyHeader={genericHeaderNode}
-      bottomNav={genericFooterNode}
+      bottomNav={renderGenericFooter}
+      stepKey={currentStep}
     >
       {errors.length > 0 && (
         <div className="bg-rose-50 border border-rose-200 p-4 rounded-xl text-xs text-rose-700 font-semibold space-y-1">
@@ -1388,10 +1428,6 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
       )}
 
       <div className="bg-white text-gray-900 rounded-2xl border border-gray-200 p-4 space-y-3">
-        {(currentStep === 2 || currentStep === 3 || currentStep === 4 || currentStep === 7) && (
-          <TechnicalSymbolBar compact />
-        )}
-
         {/* STEP 2: DATA UMUM */}
         {currentStep === 2 && (
           <div className="space-y-4">
@@ -1708,6 +1744,15 @@ export function ReportWizard({ reportId, initialInstantType = null, onClose }: R
                 accent="emerald"
                 items={extraAttachments}
                 onChange={setExtraAttachments}
+              />
+
+              <PayloadMeterBar
+                photos={selectedPhotos}
+                bapAttachments={bapAttachments}
+                extraAttachments={extraAttachments}
+                onUpdatePhotos={setSelectedPhotos}
+                onUpdateBap={setBapAttachments}
+                onUpdateExtra={setExtraAttachments}
               />
             </div>
           </div>

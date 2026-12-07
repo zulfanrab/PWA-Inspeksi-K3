@@ -1343,6 +1343,8 @@ const handleDelete = async (id: string) => {
       )}
 
       {/* MOBILE HEADER or DESKTOP TOP HEADER */}
+      {/* MOBILE HEADER or DESKTOP TOP HEADER (disembunyikan di mobile saat REPORT_WIZARD agar fokus penuh) */}
+      {(isDesktop || view !== 'REPORT_WIZARD') && (
       <header style={{ position: isDesktop ? 'sticky' : 'sticky', top: 0, zIndex: isDesktop ? 40 : 50, background: darkMode ? 'rgba(15,23,42,0.97)' : 'rgba(255,255,255,0.97)', backdropFilter: 'blur(8px)', borderBottom: `0.5px solid ${T.border}`, padding: isDesktop ? (view === 'REPORT_WIZARD' ? '0 16px' : '0 24px') : '0 16px', paddingTop: isDesktop ? 0 : 'env(safe-area-inset-top)', height: isDesktop ? 64 : `calc(52px + env(safe-area-inset-top))`, display: 'flex', alignItems: 'center', justifyContent: 'space-between', maxWidth: isDesktop ? 'none' : 640, marginLeft: isDesktop ? desktopSidebarOffset : 'auto', marginRight: isDesktop ? 0 : 'auto', transition: isDesktop ? 'margin-left 0.22s ease, padding 0.22s ease' : undefined }}>
         {isDesktop ? (
           /* Desktop Header - Page Title */
@@ -1437,9 +1439,11 @@ const handleDelete = async (id: string) => {
           </>
         )}
       </header>
+      )}
 
-      {/* Alerts & User Bar - Desktop has its own section, mobile inline */}
-      {!isDesktop && (
+
+
+      {!isDesktop && view !== 'REPORT_WIZARD' && (
         <>
           {pullStatus && (
             <div style={{ maxWidth: 640, margin: '8px auto 0', padding: '0 16px' }}>
@@ -1492,7 +1496,7 @@ const handleDelete = async (id: string) => {
       )}
 
       {/* MAIN */}
-      <main style={{ maxWidth: isDesktop ? `calc(100vw - ${desktopSidebarOffset}px)` : 640, margin: isDesktop ? 0 : '0 auto', padding: isDesktop ? (view === 'REPORT_WIZARD' ? '12px 16px 16px' : '24px 24px 32px') : '16px 16px 100px', marginLeft: isDesktop ? desktopSidebarOffset : 'auto', display: 'flex', flexDirection: 'column', gap: isDesktop ? (view === 'REPORT_WIZARD' ? 12 : 24) : 16, width: isDesktop ? `calc(100% - ${desktopSidebarOffset}px)` : '100%', minWidth: 0, boxSizing: 'border-box', overflowX: 'clip', touchAction: 'pan-y', transition: isDesktop ? 'margin-left 0.22s ease, width 0.22s ease, max-width 0.22s ease, padding 0.22s ease' : undefined }}>
+      <main style={{ maxWidth: isDesktop ? `calc(100vw - ${desktopSidebarOffset}px)` : 640, margin: isDesktop ? 0 : '0 auto', padding: isDesktop ? (view === 'REPORT_WIZARD' ? '12px 16px 16px' : '24px 24px 32px') : (view === 'REPORT_WIZARD' ? '0' : '16px 16px 100px'), marginLeft: isDesktop ? desktopSidebarOffset : 'auto', display: 'flex', flexDirection: 'column', gap: isDesktop ? (view === 'REPORT_WIZARD' ? 12 : 24) : (view === 'REPORT_WIZARD' ? 0 : 16), width: isDesktop ? `calc(100% - ${desktopSidebarOffset}px)` : '100%', minWidth: 0, boxSizing: 'border-box', overflowX: 'clip', touchAction: 'pan-y', transition: isDesktop ? 'margin-left 0.22s ease, width 0.22s ease, max-width 0.22s ease, padding 0.22s ease' : undefined }}>
 
         {/* Desktop Alerts - Visible across all views on Desktop */}
         {isDesktop && (
@@ -1704,6 +1708,7 @@ const handleDelete = async (id: string) => {
 
 
       {/* BOTTOM NAV + FAB - Only for Mobile */}
+
       {!isDesktop && (view === 'HOME' || view === 'HISTORY' || view === 'SYNC_HUB' || view === 'ADMIN' || view === 'REPORT_DASHBOARD') && (
         <nav style={{ position: 'fixed', bottom: 0, left: 0, right: 0, background: darkMode ? 'rgba(15,23,42,0.97)' : 'rgba(255,255,255,0.97)', backdropFilter: 'blur(8px)', borderTop: `0.5px solid ${T.border}`, paddingTop: 8, paddingLeft: 16, paddingRight: 16, paddingBottom: 'calc(14px + env(safe-area-inset-bottom, 0px))', display: 'flex', alignItems: 'center', justifyContent: 'space-around', maxWidth: 640, margin: '0 auto', zIndex: 40 }}>
           <NavTab icon={ICONS.home} label="Beranda" active={view === 'HOME'} onClick={() => { resetForm(); setScreenStack(['HOME']); }} />

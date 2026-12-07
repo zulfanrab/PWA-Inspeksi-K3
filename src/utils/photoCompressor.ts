@@ -161,6 +161,47 @@ export async function compressDataUrl(
 }
 
 /**
+ * Putar gambar DataURL 90 derajat searah / berlawanan jarum jam secara lokal via Canvas.
+ */
+export async function rotateImageDataUrl90(
+  dataUrl: string,
+  direction: 'cw' | 'ccw' = 'cw',
+  quality = 0.85
+): Promise<string> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) {
+        resolve(dataUrl);
+        return;
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = h;
+      canvas.height = w;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((direction === 'cw' ? 90 : -90) * (Math.PI / 180));
+      ctx.drawImage(img, -w / 2, -h / 2, w, h);
+
+      const result = canvas.toDataURL('image/jpeg', quality);
+      canvas.width = 0;
+      canvas.height = 0;
+      resolve(result);
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
+/**
  * Memberikan jeda 1 frame agar UI thread dapat me-render progress bar & animasi tanpa lag
  */
 export function yieldToMain(): Promise<void> {

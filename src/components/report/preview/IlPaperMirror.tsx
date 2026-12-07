@@ -44,7 +44,7 @@ export function IlPaperMirror({
 
   return (
     <div className="space-y-6">
-      <FolioPaperSheet pageLabel="Halaman Utama IL">
+      <FolioPaperSheet pageLabel="Halaman Utama IL" sectionId="cover">
         <PaperHeaderBand
           title="LAPORAN PEMERIKSAAN DAN PENGUJIAN"
           subtitle="INSTALASI LISTRIK"
@@ -121,7 +121,10 @@ export function IlPaperMirror({
         </div>
 
         {/* DATA CHECK LIST PEMERIKSAAN (Header Toska Mati) */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px' }}>
+        <div
+          data-preview-section="checklist"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px' }}
+        >
           DATA CHECK LIST PEMERIKSAAN
         </div>
         <table className="w-full border-collapse mb-5" style={{ fontSize: '11px', border: '1px solid #374151' }}>
@@ -157,7 +160,12 @@ export function IlPaperMirror({
         </table>
 
         {/* ANALISIS PUIL 2011 */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px' }}>ANALISIS</div>
+        <div
+          data-preview-section="analysis"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px' }}
+        >
+          ANALISIS
+        </div>
 
         <div className="mb-3" style={{ fontSize: '11.5px' }}>
           <div style={{ fontWeight: 'bold', marginBottom: '3px' }}>Perhitungan Arus Nominal (In)</div>
@@ -330,7 +338,12 @@ export function IlPaperMirror({
         </div>
 
         {/* KESIMPULAN & SYARAT-SYARAT */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px' }}>KESIMPULAN</div>
+        <div
+          data-preview-section="narrative"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px' }}
+        >
+          KESIMPULAN
+        </div>
         <p className="mb-3 whitespace-pre-line" style={{ textAlign: 'justify' }}>
           {renderedData.conclusion || '-'}
         </p>

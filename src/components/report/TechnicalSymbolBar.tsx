@@ -77,35 +77,74 @@ function insertIntoReactInput(el: EditableElement, text: string): boolean {
 
 interface TechnicalSymbolBarProps {
   compact?: boolean;
+  /**
+   * - `inline`: selalu tampil sebagai kartu statis.
+   * - `contextual`: hanya muncul ketika input teks/textarea di dalam workspace laporan sedang fokus.
+   */
+  mode?: 'inline' | 'contextual';
 }
 
 /**
  * Bar 1-klik sisip simbol teknis K3 (±, mm², m², ², Ω, °C, ≤, ≥, dll.)
  * langsung ke posisi kursor pada kolom teks atau narasi yang sedang diketik.
  */
-export function TechnicalSymbolBar({ compact = false }: TechnicalSymbolBarProps) {
+export function TechnicalSymbolBar({
+  compact = false,
+  mode = 'inline',
+}: TechnicalSymbolBarProps) {
   const lastFocusedRef = useRef<EditableElement | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
-  const timerRef = useRef<number | null>(null);
+  const [hasActiveInput, setHasActiveInput] = useState<boolean>(() =>
+    mode === 'contextual' ? isInsertableTextElement(document.activeElement) : false
+  );
+  const [dismissed, setDismissed] = useState(false);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onFocusIn = (e: FocusEvent) => {
       const target = e.target as Element | null;
+      if (blurTimerRef.current) {
+        window.clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
       if (isInsertableTextElement(target)) {
+        const insideWorkspace = Boolean(target.closest('[data-report-workspace]'));
+        if (mode === 'contextual' && !insideWorkspace) return;
+        const switchedField = lastFocusedRef.current !== target;
         lastFocusedRef.current = target;
+        setHasActiveInput(true);
+        if (switchedField) setDismissed(false);
+      } else if (mode === 'contextual') {
+        setHasActiveInput(false);
       }
     };
+
+    const onFocusOut = () => {
+      if (mode !== 'contextual') return;
+      if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = window.setTimeout(() => {
+        const active = document.activeElement;
+        if (!isInsertableTextElement(active) || !active.closest('[data-report-workspace]')) {
+          setHasActiveInput(false);
+        }
+      }, 120);
+    };
+
     document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
     return () => {
       document.removeEventListener('focusin', onFocusIn);
-      if (timerRef.current) window.clearTimeout(timerRef.current);
+      document.removeEventListener('focusout', onFocusOut);
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+      if (blurTimerRef.current) window.clearTimeout(blurTimerRef.current);
     };
-  }, []);
+  }, [mode]);
 
   const showToast = (msg: string) => {
     setFeedback(msg);
-    if (timerRef.current) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setFeedback(null), 1800);
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = window.setTimeout(() => setFeedback(null), 1600);
   };
 
   const handleInsert = async (def: SymbolButtonDef) => {
@@ -129,6 +168,54 @@ export function TechnicalSymbolBar({ compact = false }: TechnicalSymbolBarProps)
     }
   };
 
+  if (mode === 'contextual') {
+    if (!hasActiveInput || dismissed) return null;
+
+    return (
+      <div className="flex items-center gap-1.5 border-b border-gray-100 pb-2 mb-2">
+        <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider shrink-0">
+          Simbol
+        </span>
+        <div
+          className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto py-0.5"
+          style={{ scrollbarWidth: 'none' }}
+        >
+          {TECHNICAL_SYMBOLS.map((item) => (
+            <button
+              key={item.symbol}
+              type="button"
+              title={item.title}
+              onMouseDown={(e) => {
+                // Cegah fokus lepas dari input/textarea saat ketuk tombol simbol
+                e.preventDefault();
+              }}
+              onClick={() => handleInsert(item)}
+              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-emerald-50 active:scale-95 border border-slate-200 hover:border-emerald-400 text-[11px] font-bold text-slate-800 hover:text-emerald-800 transition-colors shrink-0"
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+        {feedback ? (
+          <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full shrink-0">
+            ✓ {feedback}
+          </span>
+        ) : (
+          <button
+            type="button"
+            title="Sembunyikan bar simbol untuk kolom ini"
+            aria-label="Sembunyikan bar simbol"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => setDismissed(true)}
+            className="w-6 h-6 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-100 text-[11px] font-bold flex items-center justify-center shrink-0"
+          >
+            ✕
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`bg-slate-50 border border-slate-200 rounded-xl ${
@@ -145,7 +232,6 @@ export function TechnicalSymbolBar({ compact = false }: TechnicalSymbolBarProps)
             type="button"
             title={item.title}
             onMouseDown={(e) => {
-              // Cegah fokus lepas dari input/textarea yang sedang aktif
               e.preventDefault();
             }}
             onClick={() => handleInsert(item)}
@@ -161,8 +247,7 @@ export function TechnicalSymbolBar({ compact = false }: TechnicalSymbolBarProps)
         </span>
       ) : (
         <span className="hidden sm:inline text-[10px] text-slate-400 font-medium shrink-0">
-          Ketik <code className="px-1 bg-white rounded border border-slate-200 text-slate-600">+-</code> → ± •{' '}
-          <code className="px-1 bg-white rounded border border-slate-200 text-slate-600">mm2</code> → mm²
+          Ketuk untuk sisip ke kolom aktif
         </span>
       )}
     </div>

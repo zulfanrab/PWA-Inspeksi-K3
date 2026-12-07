@@ -38,13 +38,16 @@ import {
   saveLastInspectorId,
   type ClientAutoFillEntry,
 } from '../../utils/reportAutoFill';
-import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
   type AttachmentPageItem,
 } from './AttachmentSectionCard';
-import { ReportWorkspaceLayout } from './preview/ReportWorkspaceLayout';
+import { PayloadMeterBar } from './PayloadMeterBar';
+import {
+  ReportWorkspaceLayout,
+  type ReportWorkspaceBottomNavContext,
+} from './preview/ReportWorkspaceLayout';
 import type { ReportPreviewData } from '../../utils/reportTemplatePayload';
 import {
   DocumentationPhotoPicker,
@@ -214,8 +217,8 @@ export function IlReportWizard({
     umum_listrik: boolean;
   }>({
     umum_identitas: true,
-    umum_daya: true,
-    umum_listrik: true,
+    umum_daya: false,
+    umum_listrik: false,
   });
   const [reportNumber, setReportNumber] = useState<string>(initialReportData?.reportNumber || '');
   const [autoNumberLoading, setAutoNumberLoading] = useState(false);
@@ -239,6 +242,7 @@ export function IlReportWizard({
   const [customCableTextEdited, setCustomCableTextEdited] = useState<boolean>(Boolean(initialReportData?.technicalData?.ukuranKabel));
   const [checklistOnlyFaults, setChecklistOnlyFaults] = useState(false);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [expandedCustomIlRows, setExpandedCustomIlRows] = useState<Record<string, boolean>>({});
   const [narrativeSyncedSnapshot, setNarrativeSyncedSnapshot] = useState<string>('');
   const ocrFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -440,6 +444,7 @@ export function IlReportWizard({
   const [qcNotes, setQcNotes] = useState<string | null>(null);
 
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pdf' | null>(null);
+  const [offlineDocxLoading, setOfflineDocxLoading] = useState(false);
   const [exportResult, setExportResult] = useState<{
     docxFileId?: string;
     pdfFileId?: string;
@@ -1783,6 +1788,26 @@ export function IlReportWizard({
     }
   };
 
+  const handleOfflineDocxDownload = async () => {
+    setOfflineDocxLoading(true);
+    setExportError(null);
+    try {
+      await saveNow();
+      const { downloadOfflineReportDocx } = await import('../../utils/browserDocxRenderer');
+      const fileName = await downloadOfflineReportDocx({
+        typeCode: 'IL',
+        previewData,
+        apiBase,
+        fileName: `Laporan_IL_${reportNumber.trim() || formData.companyName || 'Baru'}`,
+      });
+      showNotice('success', `Word (.docx) diunduh lokal: ${fileName}`);
+    } catch (err: any) {
+      setExportError(err?.message || 'Gagal membuat Word offline.');
+    } finally {
+      setOfflineDocxLoading(false);
+    }
+  };
+
   const handleSafeClose = async () => {
     await saveNow();
     clearActiveReportRecovery();
@@ -1802,7 +1827,7 @@ export function IlReportWizard({
 
   const stickyHeaderNode = (
     <div>
-      <div className="flex items-center justify-between gap-2 mb-2">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[10px] font-extrabold shrink-0">
@@ -1831,19 +1856,31 @@ export function IlReportWizard({
                 ↻ Ganti Sumber
               </button>
             )}
-            {autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
-              <span className="text-[10px] font-bold text-amber-600">
-                ⏳ Menyimpan otomatis...
-              </span>
-            ) : autoSaveStatus === 'error' ? (
-              <span className="text-[10px] font-bold text-red-600">
-                ⚠️ Gagal auto-save
-              </span>
-            ) : lastSavedAt ? (
-              <span className="text-[10px] font-bold text-emerald-700">
-                ☁️ Tersimpan otomatis • {lastSavedAt}
-              </span>
-            ) : null}
+            <button
+              type="button"
+              onClick={handleSaveDraft}
+              disabled={draftSaving || autoSaveStatus === 'saving'}
+              title="Ketuk untuk simpan paksa ke draf lokal"
+              className="text-left hover:underline disabled:opacity-70"
+            >
+              {draftSaving || autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
+                <span className="text-[10px] font-bold text-amber-600">
+                  ⏳ Menyimpan...
+                </span>
+              ) : autoSaveStatus === 'error' ? (
+                <span className="text-[10px] font-bold text-red-600">
+                  ⚠️ Gagal • Ketuk simpan
+                </span>
+              ) : lastSavedAt ? (
+                <span className="text-[10px] font-bold text-emerald-700">
+                  ☁️ Tersimpan • {lastSavedAt}
+                </span>
+              ) : (
+                <span className="text-[10px] font-semibold text-gray-400">
+                  Auto-save aktif
+                </span>
+              )}
+            </button>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1857,9 +1894,11 @@ export function IlReportWizard({
             type="button"
             onClick={handleSaveDraft}
             disabled={draftSaving || autoSaveStatus === 'saving'}
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
+            title="Simpan draf sekarang"
+            className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
           >
-            {draftSaving || autoSaveStatus === 'saving' ? '⏳' : '💾'} Draf
+            {draftSaving || autoSaveStatus === 'saving' ? '⏳' : '💾'}
+            <span className="hidden sm:inline ml-1">Draf</span>
           </button>
           <button
             type="button"
@@ -1901,7 +1940,7 @@ export function IlReportWizard({
     </div>
   );
 
-  const bottomNavNode = (
+  const renderBottomNav = (navCtx: ReportWorkspaceBottomNavContext) => (
     <div className="flex items-center justify-between gap-2">
       {step === 1 ? (
         <button
@@ -1920,14 +1959,29 @@ export function IlReportWizard({
           ← Sebelumnya
         </button>
       )}
-      <button
-        type="button"
-        onClick={handleSaveDraft}
-        disabled={draftSaving || autoSaveStatus === 'saving'}
-        className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-50 disabled:opacity-50"
-      >
-        {draftSaving || autoSaveStatus === 'saving' ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
-      </button>
+      {navCtx.isDesktop ? (
+        <button
+          type="button"
+          onClick={navCtx.toggleDesktopPreview}
+          className={`px-3 py-2 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 transition-all ${
+            navCtx.showDesktopPreview
+              ? 'bg-slate-100 border-gray-200 text-gray-700 hover:bg-gray-200'
+              : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+          }`}
+        >
+          <span>👁️</span>
+          <span>{navCtx.showDesktopPreview ? 'Tutup Preview' : 'Live Preview'}</span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={navCtx.openPreview}
+          className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-all"
+        >
+          <span>👁️</span>
+          <span>Preview</span>
+        </button>
+      )}
       {step < 4 ? (
         <button
           type="button"
@@ -1954,7 +2008,8 @@ export function IlReportWizard({
       <ReportWorkspaceLayout
         previewData={previewData}
         stickyHeader={stickyHeaderNode}
-        bottomNav={bottomNavNode}
+        bottomNav={renderBottomNav}
+        stepKey={step}
       >
         {uiNotice && (
           <div
@@ -1979,8 +2034,6 @@ export function IlReportWizard({
         {/* ================= STEP 1: IDENTITAS & 12 DATA UMUM ================= */}
         {step === 1 && (
           <div className="space-y-4">
-            <TechnicalSymbolBar compact />
-
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <h3 className="text-xs font-extrabold text-gray-800 uppercase tracking-wider">
                 Identitas Laporan & Ahli K3 Bidang Listrik
@@ -2489,8 +2542,6 @@ export function IlReportWizard({
         {/* ================= STEP 2: ANALISIS PUIL 2011, PENGUKURAN & CHECKLIST ================= */}
         {step === 2 && (
           <div className="space-y-4">
-            <TechnicalSymbolBar compact />
-
             {/* A. Kalkulator Arus Nominal & KHA Kabel Utama */}
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2964,22 +3015,31 @@ export function IlReportWizard({
                     <div className="divide-y divide-gray-100">
                       {visibleItems.map((item) => {
                         const val = checklistResults[item.itemId] ?? '-';
+                        const isFault = isChecklistItemFaulty(item.itemId, val);
+                        const isQuickPreset = (CHECKLIST_QUICK_RESULTS as readonly string[]).includes(val);
+                        const showCustomInput =
+                          isTestingCat || !isQuickPreset || Boolean(expandedCustomIlRows[item.itemId]);
                         return (
-                          <div key={item.itemId} className="p-3 space-y-2">
+                          <div
+                            key={item.itemId}
+                            className={`p-3 space-y-2 transition-colors ${
+                              isFault ? 'bg-red-50/40 border-l-4 border-l-red-500' : ''
+                            }`}
+                          >
                             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
                               <div className="min-w-0">
-                                <p className="text-xs font-semibold text-gray-800">
+                                <p className="text-xs font-semibold text-gray-800 leading-snug">
                                   <span className="text-gray-400 font-mono mr-1.5">{item.itemId}</span>
                                   {item.description}
                                 </p>
-                                <p className="text-[10px] text-gray-400">
+                                <p className="text-[10px] text-gray-400 mt-0.5">
                                   Rujukan: {item.standard || '-'} • Metode: {item.method || 'Penilaian'}
                                 </p>
                               </div>
                             </div>
 
                             {!isTestingCat && (
-                              <div className="flex flex-wrap gap-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 {CHECKLIST_QUICK_RESULTS.map((opt) => (
                                   <button
                                     key={opt}
@@ -2987,33 +3047,54 @@ export function IlReportWizard({
                                     onClick={() =>
                                       setChecklistResults((prev) => ({ ...prev, [item.itemId]: opt }))
                                     }
-                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
+                                    className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold border transition-colors ${
                                       val === opt
                                         ? isChecklistItemFaulty(item.itemId, opt)
                                           ? 'bg-red-600 text-white border-transparent'
                                           : 'bg-emerald-600 text-white border-transparent'
-                                        : 'bg-white text-gray-600 border-gray-200'
+                                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
                                     }`}
                                   >
                                     {opt}
                                   </button>
                                 ))}
+                                {!showCustomInput && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExpandedCustomIlRows((prev) => ({ ...prev, [item.itemId]: true }));
+                                      requestAnimationFrame(() => {
+                                        document.getElementById(`il-check-${item.itemId}`)?.focus();
+                                      });
+                                    }}
+                                    className="px-2 py-1 rounded-lg text-[10.5px] font-bold text-gray-400 hover:text-emerald-700 hover:bg-gray-50 ml-auto"
+                                  >
+                                    ✎ Teks
+                                  </button>
+                                )}
                               </div>
                             )}
 
-                            <input
-                              type="text"
-                              value={val}
-                              onChange={(e) => {
-                                const v = formatTechnicalSymbolsLive(e.target.value);
-                                if (isTestingCat) {
-                                  setEditedTestingRows((prev) => ({ ...prev, [item.itemId]: true }));
-                                }
-                                setChecklistResults((prev) => ({ ...prev, [item.itemId]: v }));
-                              }}
-                              placeholder="Hasil pemeriksaan/pengukuran..."
-                              className="w-full px-2.5 py-1.5 text-[11px] bg-gray-50 border border-gray-200 rounded-lg font-medium"
-                            />
+                            {showCustomInput && (
+                              <input
+                                id={`il-check-${item.itemId}`}
+                                type="text"
+                                value={val}
+                                onChange={(e) => {
+                                  const v = formatTechnicalSymbolsLive(e.target.value);
+                                  if (isTestingCat) {
+                                    setEditedTestingRows((prev) => ({ ...prev, [item.itemId]: true }));
+                                  }
+                                  setChecklistResults((prev) => ({ ...prev, [item.itemId]: v }));
+                                }}
+                                placeholder="Hasil pemeriksaan/pengukuran..."
+                                className={`w-full px-2.5 py-1.5 text-[11px] rounded-lg font-medium border focus:outline-none ${
+                                  isFault
+                                    ? 'bg-white border-red-200 focus:border-red-400'
+                                    : 'bg-gray-50 border-gray-200 focus:border-emerald-400'
+                                }`}
+                              />
+                            )}
                           </div>
                         );
                       })}
@@ -3028,8 +3109,6 @@ export function IlReportWizard({
         {/* ================= STEP 3: NARASI, FOTO & LAMPIRAN ================= */}
         {step === 3 && (
           <div className="space-y-4">
-            <TechnicalSymbolBar compact />
-
             {isNarrativeStale && (
               <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-amber-900">
@@ -3141,6 +3220,18 @@ export function IlReportWizard({
               accent="emerald"
               items={extraAttachments}
               onChange={setExtraAttachments}
+            />
+
+            <PayloadMeterBar
+              photos={photos}
+              bapAttachments={bapAttachments}
+              extraAttachments={extraAttachments}
+              skpPerusahaanImage={companySkpImage}
+              skpAhliImage={selectedInspector?.skpImageDataUrl}
+              onUpdatePhotos={setPhotos}
+              onUpdateBap={setBapAttachments}
+              onUpdateExtra={setExtraAttachments}
+              onNotice={showNotice}
             />
           </div>
         )}
@@ -3320,24 +3411,46 @@ export function IlReportWizard({
                 </div>
               )}
 
+              <PayloadMeterBar
+                photos={photos}
+                bapAttachments={bapAttachments}
+                extraAttachments={extraAttachments}
+                skpPerusahaanImage={companySkpImage}
+                skpAhliImage={selectedInspector?.skpImageDataUrl}
+                onUpdatePhotos={setPhotos}
+                onUpdateBap={setBapAttachments}
+                onUpdateExtra={setExtraAttachments}
+                onNotice={showNotice}
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                 <button
                   type="button"
-                  disabled={exportingFormat !== null}
+                  disabled={exportingFormat !== null || offlineDocxLoading}
                   onClick={() => handleExport('docx')}
                   className="py-3.5 px-4 rounded-2xl bg-blue-600 text-white text-xs font-extrabold hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {exportingFormat === 'docx' ? 'Membuat Word...' : '📝 Export Word (.docx)'}
+                  {exportingFormat === 'docx' ? 'Membuat Word...' : '📝 Export Word (.docx) + Drive'}
                 </button>
                 <button
                   type="button"
-                  disabled={exportingFormat !== null}
+                  disabled={exportingFormat !== null || offlineDocxLoading}
                   onClick={() => handleExport('pdf')}
                   className="py-3.5 px-4 rounded-2xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-50"
                 >
                   {exportingFormat === 'pdf' ? 'Membuat PDF Identik...' : '📄 Export PDF (Identik Word)'}
                 </button>
               </div>
+              <button
+                type="button"
+                disabled={exportingFormat !== null || offlineDocxLoading}
+                onClick={handleOfflineDocxDownload}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50"
+              >
+                {offlineDocxLoading
+                  ? '⏳ Menyusun file .docx langsung di perangkat...'
+                  : '📥 Unduh Word (.docx) Langsung (Offline / Tanpa Batas 4.2 MB)'}
+              </button>
             </div>
           </div>
         )}

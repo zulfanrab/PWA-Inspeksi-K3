@@ -1,5 +1,5 @@
 // src/components/report/preview/LiveDocumentPreview.tsx
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { getApiBaseUrl } from '../../../config';
 import {
   loadCachedDocxTemplate,
@@ -11,9 +11,29 @@ import {
 } from '../../../utils/reportTemplatePayload';
 import { HtmlPaperMirror, hasDedicatedHtmlMirror } from './HtmlPaperMirror';
 
+type PreviewSectionId = 'cover' | 'checklist' | 'analysis' | 'narrative' | 'photos' | 'appendices';
+
+const PREVIEW_JUMP_TABS: Array<{ id: PreviewSectionId; label: string }> = [
+  { id: 'cover', label: 'Cover' },
+  { id: 'checklist', label: 'Checklist' },
+  { id: 'analysis', label: 'Analisis' },
+  { id: 'narrative', label: 'Narasi' },
+  { id: 'photos', label: 'Foto' },
+  { id: 'appendices', label: 'Lampiran' },
+];
+
+const DOCX_HEADING_PATTERNS: Record<Exclude<PreviewSectionId, 'cover'>, RegExp> = {
+  checklist: /DATA\s+CHECK\s*LIST/i,
+  analysis: /HASIL\s+PENGUJIAN|PERHITUNGAN\s+ARUS|^\s*ANALISIS\s*$/i,
+  narrative: /^\s*(?:V\.\s*)?KESIMPULAN\s*$/i,
+  photos: /DOKUMENTASI\s+(?:HASIL\s+)?PEMERIKSAAN/i,
+  appendices: /BERITA\s+ACARA\s+PEMERIKSAAN|SURAT\s+KEPUTUSAN|LAMPIRAN\s+TAMBAHAN/i,
+};
+
 interface LiveDocumentPreviewProps {
   previewData: ReportPreviewData;
   mode: 'desktop' | 'mobile-modal';
+  activeStep?: number;
   onHideDesktop?: () => void;
   onCloseMobile?: () => void;
 }
@@ -23,6 +43,7 @@ type EngineState = 'loading-template' | 'docx-ready' | 'fallback-html';
 export function LiveDocumentPreview({
   previewData,
   mode,
+  activeStep,
   onHideDesktop,
   onCloseMobile,
 }: LiveDocumentPreviewProps) {
@@ -38,6 +59,9 @@ export function LiveDocumentPreview({
   const [manualZoom, setManualZoom] = useState<number>(isDesktop ? 0.75 : 0.48);
   const [showMedia, setShowMedia] = useState<boolean>(!isDesktop);
   const [preferHtmlOnDesktop, setPreferHtmlOnDesktop] = useState<boolean>(false);
+  const [followStep, setFollowStep] = useState<boolean>(isDesktop);
+  const [activeJumpSection, setActiveJumpSection] = useState<PreviewSectionId>('cover');
+  const prevStepRef = useRef<number | undefined>(activeStep);
 
   const [templateBuffer, setTemplateBuffer] = useState<ArrayBuffer | null>(null);
   const [engineState, setEngineState] = useState<EngineState>(
@@ -272,6 +296,68 @@ export function LiveDocumentPreview({
     setManualZoom(Number(Math.max(0.3, Math.min(1.5, base + delta)).toFixed(2)));
   };
 
+  const jumpToSection = useCallback(
+    (sectionId: PreviewSectionId) => {
+      setActiveJumpSection(sectionId);
+      const viewportEl = scrollViewportRef.current;
+      if (!viewportEl) return;
+
+      if (sectionId === 'cover') {
+        viewportEl.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      let targetEl: Element | null = null;
+      if (!activeDocxMode) {
+        targetEl = mirrorWrapRef.current?.querySelector(`[data-preview-section="${sectionId}"]`) || null;
+      } else if (docxBodyRef.current) {
+        const regex = DOCX_HEADING_PATTERNS[sectionId];
+        const candidates = docxBodyRef.current.querySelectorAll('p, div, td, th, h1, h2, h3, span');
+        for (let i = 0; i < candidates.length; i++) {
+          const el = candidates[i];
+          const text = (el.textContent || '').trim();
+          if (text.length > 0 && text.length < 110 && regex.test(text)) {
+            targetEl = el;
+            break;
+          }
+        }
+        if (!targetEl && sectionId === 'appendices') {
+          const sections = docxBodyRef.current.querySelectorAll('section.aksara-docx-preview');
+          if (sections.length > 1) {
+            targetEl = sections[sections.length - 1];
+          }
+        }
+      }
+
+      if (!targetEl) return;
+      const viewportRect = viewportEl.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const targetTop = viewportEl.scrollTop + (targetRect.top - viewportRect.top) - 16;
+      viewportEl.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+    },
+    [activeDocxMode]
+  );
+
+  // Auto-Follow Step: saat pindah step 1 <-> 2 <-> 3 <-> 4, preview ikut melompat ke bagian relevan
+  useEffect(() => {
+    if (activeStep === undefined) return;
+    if (prevStepRef.current === activeStep) return;
+    prevStepRef.current = activeStep;
+    if (!followStep) return;
+
+    const targetMap: Record<number, PreviewSectionId> = {
+      1: 'cover',
+      2: 'checklist',
+      3: 'narrative',
+      4: 'analysis',
+    };
+    const nextSec = targetMap[activeStep];
+    if (nextSec) {
+      const t = window.setTimeout(() => jumpToSection(nextSec), 120);
+      return () => window.clearTimeout(t);
+    }
+  }, [activeStep, followStep, jumpToSection]);
+
   return (
     <div className="flex flex-col h-full w-full bg-slate-200/80 select-text">
       {/* Toolbar Atas (dengan safe-area inset agar tidak menabrak notch/status bar HP) */}
@@ -417,6 +503,43 @@ export function LiveDocumentPreview({
             </button>
           )}
         </div>
+      </div>
+
+      {/* Bar Lompat Cepat Bagian + Ikuti Step */}
+      <div className="bg-slate-50 border-b border-gray-200 px-3 py-1.5 flex items-center gap-1.5 shrink-0">
+        <div
+          className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto"
+          style={{ scrollbarWidth: 'none' }}
+        >
+          {PREVIEW_JUMP_TABS.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => jumpToSection(tab.id)}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold whitespace-nowrap transition-colors shrink-0 ${
+                activeJumpSection === tab.id
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-white border border-gray-200 text-gray-600 hover:border-emerald-400 hover:text-emerald-800'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        {isDesktop && activeStep !== undefined && (
+          <button
+            type="button"
+            onClick={() => setFollowStep((v) => !v)}
+            title="Gulir preview otomatis mengikuti langkah yang sedang diisi"
+            className={`px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0 transition-colors ${
+              followStep
+                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                : 'bg-white text-gray-500 border-gray-200'
+            }`}
+          >
+            {followStep ? '✓ Ikuti Step' : 'Ikuti Step'}
+          </button>
+        )}
       </div>
 
       {/* Notifikasi Fallback Ramah (tanpa menutupi konten) */}

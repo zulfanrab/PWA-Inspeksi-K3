@@ -8,12 +8,15 @@ export const TOSKA_SUBTLE = '#E3F0F0';
 export function FolioPaperSheet({
   children,
   pageLabel,
+  sectionId,
 }: {
   children: React.ReactNode;
   pageLabel?: string;
+  sectionId?: string;
 }) {
   return (
     <div
+      data-preview-section={sectionId}
       className="bg-white text-black shadow-md border border-slate-300 mx-auto relative"
       style={{
         width: '816px', // 215.9 mm (Folio/F4 width at 96 DPI)
@@ -137,7 +140,7 @@ export function PaperAppendices({
     <>
       {/* 1. Dokumentasi Pemeriksaan & Foto Bersama */}
       {(rows.length > 0 || jointPhoto) && (
-        <FolioPaperSheet pageLabel="Dokumentasi Foto">
+        <FolioPaperSheet pageLabel="Dokumentasi Foto" sectionId="photos">
           <div
             style={{
               fontWeight: 'bold',
@@ -242,6 +245,7 @@ export function PaperAppendices({
       )}
 
       {/* 2. Lampiran BAP (Berita Acara Pemeriksaan) - SEBELUM SKP */}
+      <div data-preview-section="appendices" className="space-y-6">
       {bapAttachments.map((att, idx) => (
         <FolioPaperSheet key={`bap-${idx}`} pageLabel={`BAP Hal. ${idx + 1}`}>
           <div style={{ fontWeight: 'bold', fontSize: '12px', textAlign: 'center', marginBottom: '10px' }}>
@@ -317,6 +321,7 @@ export function PaperAppendices({
           )}
         </FolioPaperSheet>
       ))}
+      </div>
     </>
   );
 }

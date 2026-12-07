@@ -1,7 +1,12 @@
 // src/components/report/DocumentationPhotoPicker.tsx
-import React, { useMemo, useRef, useState } from 'react';
-import { compressFileToDataUrl, yieldToMain } from '../../utils/photoCompressor';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  compressFileToDataUrl,
+  rotateImageDataUrl90,
+  yieldToMain,
+} from '../../utils/photoCompressor';
 import { isHeicFile } from '../../utils/heicConvert';
+import { registerBackInterceptor } from '../../utils/navigationGuard';
 
 export interface DocPhotoItemState {
   id: string;
@@ -354,9 +359,73 @@ export function DocumentationPhotoPicker({
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<{ current: number; total: number } | null>(null);
   const [uploadFeedback, setUploadFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [lightboxPhotoId, setLightboxPhotoId] = useState<string | null>(null);
+  const [rotatingPhotoId, setRotatingPhotoId] = useState<string | null>(null);
+
+  const lightboxIdx = useMemo(
+    () => (lightboxPhotoId ? photos.findIndex((p) => p.id === lightboxPhotoId) : -1),
+    [photos, lightboxPhotoId]
+  );
+  const lightboxPhoto = lightboxIdx >= 0 ? photos[lightboxIdx] : null;
+
+  useEffect(() => {
+    if (!lightboxPhotoId) return;
+    if (lightboxIdx < 0) {
+      setLightboxPhotoId(null);
+      return;
+    }
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const unregister = registerBackInterceptor(() => {
+      setLightboxPhotoId(null);
+      return true;
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+      if (e.key === 'Escape') {
+        setLightboxPhotoId(null);
+        return;
+      }
+      if (activeTag === 'input' || activeTag === 'textarea') return;
+      if (e.key === 'ArrowLeft' && lightboxIdx > 0) {
+        setLightboxPhotoId(photos[lightboxIdx - 1].id);
+      } else if (e.key === 'ArrowRight' && lightboxIdx < photos.length - 1) {
+        setLightboxPhotoId(photos[lightboxIdx + 1].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      unregister();
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [lightboxPhotoId, lightboxIdx, photos]);
 
   const resolveSrc = (p: DocPhotoItemState) =>
     p.dataUrl || (p.driveFileId ? `${apiBase}/api/photo-proxy?fileId=${p.driveFileId}` : '');
+
+  const handleRotatePhoto = async (photo: DocPhotoItemState) => {
+    if (rotatingPhotoId) return;
+    setRotatingPhotoId(photo.id);
+    try {
+      const rawSrc =
+        photo.dataUrl && photo.dataUrl.includes('base64,')
+          ? photo.dataUrl
+          : await resolveDocPhotoDataUrl(photo, apiBase);
+      if (!rawSrc) {
+        setUploadFeedback({ type: 'error', text: 'Foto belum dapat dimuat untuk diputar.' });
+        return;
+      }
+      const rotated = await rotateImageDataUrl90(rawSrc, 'cw', 0.85);
+      onChange((prev) =>
+        prev.map((item) => (item.id === photo.id ? { ...item, dataUrl: rotated } : item))
+      );
+    } catch (err: any) {
+      setUploadFeedback({ type: 'error', text: `Gagal memutar foto: ${err?.message || 'error'}` });
+    } finally {
+      setRotatingPhotoId(null);
+    }
+  };
 
   const ingestImageFiles = async (rawFiles: File[]) => {
     const validFiles = rawFiles.filter(isSupportedImageFile);
@@ -832,30 +901,37 @@ export function DocumentationPhotoPicker({
                   </button>
                 </div>
 
-                {/* Tombol Aksi Eksplisit */}
-                <div className="flex flex-col gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, p.id))}
-                    className={`w-full py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors border ${
-                      isOrdered
-                        ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
-                        : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                    }`}
-                  >
-                    {isOrdered ? `✓ Urutan Foto ke-${p.selectionOrder}` : `+ Pilih Urutan ke-${nextOrder}`}
-                  </button>
-
+                {/* Tombol Aksi Ringkas (Foto Bersama + Putar + Zoom) */}
+                <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => onChange((prev) => toggleJointDocPhoto(prev, p.id))}
-                    className={`w-full py-1.5 px-2 rounded-lg text-[11px] font-bold transition-colors border ${
+                    className={`flex-1 py-1.5 px-2 rounded-lg text-[10.5px] font-bold transition-colors border truncate ${
                       p.isJointPhoto
                         ? 'bg-amber-600 text-white border-amber-600 hover:bg-amber-700'
                         : 'bg-amber-50/80 text-amber-800 border-amber-200 hover:bg-amber-100'
                     }`}
                   >
                     {p.isJointPhoto ? '★ Foto Bersama' : '👥 Foto Bersama'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRotatePhoto(p)}
+                    disabled={rotatingPhotoId === p.id}
+                    title="Putar foto 90° searah jarum jam"
+                    aria-label="Putar foto 90 derajat"
+                    className="w-8 h-7 rounded-lg bg-gray-100 hover:bg-emerald-50 border border-gray-200 hover:border-emerald-300 text-gray-700 text-xs font-bold flex items-center justify-center shrink-0 disabled:opacity-50"
+                  >
+                    {rotatingPhotoId === p.id ? '⏳' : '↻'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLightboxPhotoId(p.id)}
+                    title="Perbesar foto & edit keterangan"
+                    aria-label="Perbesar foto"
+                    className="w-8 h-7 rounded-lg bg-gray-100 hover:bg-slate-200 border border-gray-200 text-gray-700 text-xs font-bold flex items-center justify-center shrink-0"
+                  >
+                    🔍
                   </button>
                 </div>
 
@@ -875,6 +951,150 @@ export function DocumentationPhotoPicker({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {/* Modal Lightbox Zoom, Rotasi 90° & Edit Caption Cepat */}
+      {lightboxPhoto && (
+        <div
+          className="fixed inset-0 z-[85] h-[100dvh] bg-slate-950/92 text-white flex flex-col"
+          onClick={() => setLightboxPhotoId(null)}
+        >
+          {/* Header Lightbox */}
+          <div
+            className="flex items-center justify-between gap-2 px-4 pb-3 border-b border-white/10 shrink-0"
+            style={{ paddingTop: 'calc(env(safe-area-inset-top, 0px) + 12px)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="min-w-0">
+              <p className="text-xs font-extrabold truncate">
+                Foto {lightboxIdx + 1} dari {photos.length}
+                {lightboxPhoto.fileName ? ` • ${lightboxPhoto.fileName}` : ''}
+              </p>
+              <p className="text-[10.5px] text-slate-400">
+                {lightboxPhoto.isJointPhoto
+                  ? '★ Terpilih sebagai Foto Bersama'
+                  : lightboxPhoto.selectionOrder !== null
+                  ? `✓ Masuk Dokumentasi Urutan #${lightboxPhoto.selectionOrder}`
+                  : 'Belum masuk urutan dokumentasi'}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleRotatePhoto(lightboxPhoto)}
+                disabled={rotatingPhotoId === lightboxPhoto.id}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold border border-white/15 disabled:opacity-50"
+              >
+                {rotatingPhotoId === lightboxPhoto.id ? '⏳ Putar...' : '↻ Putar 90°'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxPhotoId(null)}
+                className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 text-xs font-extrabold"
+              >
+                ✕ Tutup
+              </button>
+            </div>
+          </div>
+
+          {/* Area Gambar Utama */}
+          <div
+            className="flex-1 min-h-0 relative flex items-center justify-center p-3 sm:p-6 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {lightboxIdx > 0 && (
+              <button
+                type="button"
+                onClick={() => setLightboxPhotoId(photos[lightboxIdx - 1].id)}
+                aria-label="Foto sebelumnya"
+                className="hidden sm:flex absolute left-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/55 hover:bg-black/80 border border-white/20 items-center justify-center text-sm font-black"
+              >
+                ◀
+              </button>
+            )}
+            <img
+              src={resolveSrc(lightboxPhoto)}
+              alt={lightboxPhoto.caption}
+              className="max-h-full max-w-full object-contain rounded-lg select-none"
+            />
+            {lightboxIdx < photos.length - 1 && (
+              <button
+                type="button"
+                onClick={() => setLightboxPhotoId(photos[lightboxIdx + 1].id)}
+                aria-label="Foto berikutnya"
+                className="hidden sm:flex absolute right-4 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/55 hover:bg-black/80 border border-white/20 items-center justify-center text-sm font-black"
+              >
+                ▶
+              </button>
+            )}
+          </div>
+
+          {/* Kontrol Bawah Lightbox */}
+          <div
+            className="bg-slate-900/95 border-t border-white/10 px-4 pt-3 space-y-2.5 shrink-0"
+            style={{ paddingBottom: 'calc(env(safe-area-inset-bottom, 0px) + 12px)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="text"
+              value={lightboxPhoto.caption}
+              onChange={(e) => {
+                const v = e.target.value;
+                onChange((prev) =>
+                  prev.map((item) => (item.id === lightboxPhoto.id ? { ...item, caption: v } : item))
+                );
+              }}
+              placeholder="Tulis keterangan foto..."
+              className="w-full px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white placeholder-slate-400 focus:outline-none focus:border-emerald-400"
+            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onChange((prev) => toggleDocPhotoOrder(prev, lightboxPhoto.id))}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold border ${
+                    lightboxPhoto.selectionOrder !== null && !lightboxPhoto.isJointPhoto
+                      ? 'bg-emerald-600 text-white border-emerald-500'
+                      : 'bg-slate-800 text-slate-200 border-slate-700'
+                  }`}
+                >
+                  {lightboxPhoto.selectionOrder !== null && !lightboxPhoto.isJointPhoto
+                    ? `✓ Urutan #${lightboxPhoto.selectionOrder}`
+                    : '+ Masuk Urutan'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange((prev) => toggleJointDocPhoto(prev, lightboxPhoto.id))}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold border ${
+                    lightboxPhoto.isJointPhoto
+                      ? 'bg-amber-600 text-white border-amber-500'
+                      : 'bg-slate-800 text-slate-200 border-slate-700'
+                  }`}
+                >
+                  {lightboxPhoto.isJointPhoto ? '★ Foto Bersama' : '👥 Foto Bersama'}
+                </button>
+              </div>
+              <div className="flex items-center gap-1.5 sm:hidden">
+                <button
+                  type="button"
+                  disabled={lightboxIdx <= 0}
+                  onClick={() => lightboxIdx > 0 && setLightboxPhotoId(photos[lightboxIdx - 1].id)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold disabled:opacity-30"
+                >
+                  ◀
+                </button>
+                <button
+                  type="button"
+                  disabled={lightboxIdx >= photos.length - 1}
+                  onClick={() => lightboxIdx < photos.length - 1 && setLightboxPhotoId(photos[lightboxIdx + 1].id)}
+                  className="px-3 py-2 rounded-xl bg-slate-800 border border-slate-700 text-xs font-bold disabled:opacity-30"
+                >
+                  ▶
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       )}
     </div>

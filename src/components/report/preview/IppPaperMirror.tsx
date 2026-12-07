@@ -58,7 +58,7 @@ export function IppPaperMirror({
 
   return (
     <div className="space-y-6">
-      <FolioPaperSheet pageLabel="Halaman Utama IPP">
+      <FolioPaperSheet pageLabel="Halaman Utama IPP" sectionId="cover">
         <PaperHeaderBand
           title="LAPORAN PEMERIKSAAN DAN PENGUJIAN"
           subtitle="INSTALASI PENYALUR PETIR"
@@ -125,7 +125,10 @@ export function IppPaperMirror({
         </div>
 
         {/* CHECKLIST A-E (Header Warna Toska Mati) */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px', textDecoration: 'underline' }}>
+        <div
+          data-preview-section="checklist"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '6px', textDecoration: 'underline' }}
+        >
           III. DATA CHECK LIST PEMERIKSAAN FISIK
         </div>
         <table className="w-full border-collapse mb-4" style={{ fontSize: '11.5px', border: '1px solid #374151' }}>
@@ -193,7 +196,10 @@ export function IppPaperMirror({
         )}
 
         {/* PENGUKURAN GROUNDING & SIGMAT */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px', textDecoration: 'underline' }}>
+        <div
+          data-preview-section="analysis"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px', textDecoration: 'underline' }}
+        >
           IV. HASIL PENGUJIAN TAHANAN PEMBUMIAN &amp; DIMENSI PENGHANTAR
         </div>
         <div className="mb-2" style={{ fontSize: '11.5px' }}>
@@ -225,7 +231,10 @@ export function IppPaperMirror({
         </table>
 
         {/* KESIMPULAN & SARAN */}
-        <div style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px', textDecoration: 'underline' }}>
+        <div
+          data-preview-section="narrative"
+          style={{ fontWeight: 'bold', fontSize: '12.5px', marginBottom: '4px', textDecoration: 'underline' }}
+        >
           V. KESIMPULAN
         </div>
         <p className="mb-3 whitespace-pre-line" style={{ textAlign: 'justify' }}>

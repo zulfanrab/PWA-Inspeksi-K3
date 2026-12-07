@@ -37,13 +37,16 @@ import {
   saveLastInspectorId,
   type ClientAutoFillEntry,
 } from '../../utils/reportAutoFill';
-import { TechnicalSymbolBar } from './TechnicalSymbolBar';
 import {
   AttachmentSectionCard,
   mapInitialAttachments,
   type AttachmentPageItem,
 } from './AttachmentSectionCard';
-import { ReportWorkspaceLayout } from './preview/ReportWorkspaceLayout';
+import { PayloadMeterBar } from './PayloadMeterBar';
+import {
+  ReportWorkspaceLayout,
+  type ReportWorkspaceBottomNavContext,
+} from './preview/ReportWorkspaceLayout';
 import type { ReportPreviewData } from '../../utils/reportTemplatePayload';
 import {
   DocumentationPhotoPicker,
@@ -148,8 +151,8 @@ export function IppReportWizard({
   // --- STEP 1: DATA UMUM, MULTI-ACCORDION & AUTO-FILL ---
   const [openSections, setOpenSections] = useState<{ identitas: boolean; dimensi: boolean; konstruksi: boolean }>({
     identitas: true,
-    dimensi: true,
-    konstruksi: true,
+    dimensi: false,
+    konstruksi: false,
   });
   const [reportNumber, setReportNumber] = useState<string>(
     initialReportData?.reportNumber || ''
@@ -173,6 +176,7 @@ export function IppReportWizard({
   // Filter & Collapse Checklist Step 2
   const [checklistOnlyFaults, setChecklistOnlyFaults] = useState(false);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
+  const [expandedRemarks, setExpandedRemarks] = useState<Record<string, boolean>>({});
   const [narrativeSyncedSnapshot, setNarrativeSyncedSnapshot] = useState<string>('');
   const ocrFileInputRef = useRef<HTMLInputElement>(null);
 
@@ -318,6 +322,7 @@ export function IppReportWizard({
   const [qcNotes, setQcNotes] = useState<string | null>(null);
 
   const [exportingFormat, setExportingFormat] = useState<'docx' | 'pdf' | null>(null);
+  const [offlineDocxLoading, setOfflineDocxLoading] = useState(false);
   const [exportResult, setExportResult] = useState<{ docxFileId?: string; pdfFileId?: string; message?: string } | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
 
@@ -1640,6 +1645,26 @@ export function IppReportWizard({
     extraAttachments,
   ]);
 
+  const handleOfflineDocxDownload = async () => {
+    setOfflineDocxLoading(true);
+    setExportError(null);
+    try {
+      await saveNow();
+      const { downloadOfflineReportDocx } = await import('../../utils/browserDocxRenderer');
+      const fileName = await downloadOfflineReportDocx({
+        typeCode: 'IPP',
+        previewData,
+        apiBase,
+        fileName: `Laporan_IPP_${reportNumber.trim() || formData.companyName || 'Baru'}`,
+      });
+      showNotice('success', `Word (.docx) diunduh lokal: ${fileName}`);
+    } catch (err: any) {
+      setExportError(err?.message || 'Gagal membuat Word offline.');
+    } finally {
+      setOfflineDocxLoading(false);
+    }
+  };
+
   const handleSafeClose = async () => {
     if (autoSaveStatus === 'pending') {
       await saveNow();
@@ -1657,7 +1682,7 @@ export function IppReportWizard({
 
   const stickyHeaderNode = (
     <div>
-      <div className="flex items-center justify-between gap-2 mb-2">
+      <div className="flex items-center justify-between gap-2 mb-1.5">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5">
             <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-extrabold shrink-0">
@@ -1676,26 +1701,33 @@ export function IppReportWizard({
             {onChangeSource && (
               <button
                 type="button"
-                onClick={() => {
-                  if (confirm('Ganti sumber inspeksi? Draf saat ini sudah tersimpan otomatis.')) {
-                    clearActiveReportRecovery();
-                    onChangeSource();
-                  }
+                onClick={async () => {
+                  await saveNow();
+                  clearActiveReportRecovery();
+                  onChangeSource();
                 }}
                 className="text-[11px] font-semibold text-emerald-600 hover:underline"
               >
                 ↻ Ganti Sumber
               </button>
             )}
-            {autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
-              <span className="text-[10px] font-bold text-amber-600">⏳ Menyimpan otomatis...</span>
-            ) : autoSaveStatus === 'error' ? (
-              <span className="text-[10px] font-bold text-red-600">⚠️ Gagal auto-save</span>
-            ) : lastSavedAt ? (
-              <span className="text-[10px] font-bold text-emerald-700">☁️ Tersimpan otomatis • {lastSavedAt}</span>
-            ) : (
-              <span className="text-[10px] font-semibold text-gray-400">Auto-save aktif</span>
-            )}
+            <button
+              type="button"
+              onClick={handleSaveDraft}
+              disabled={draftSaving}
+              title="Ketuk untuk simpan paksa ke draf lokal"
+              className="text-left hover:underline disabled:opacity-70"
+            >
+              {draftSaving || autoSaveStatus === 'saving' || autoSaveStatus === 'pending' ? (
+                <span className="text-[10px] font-bold text-amber-600">⏳ Menyimpan...</span>
+              ) : autoSaveStatus === 'error' ? (
+                <span className="text-[10px] font-bold text-red-600">⚠️ Gagal • Ketuk simpan</span>
+              ) : lastSavedAt ? (
+                <span className="text-[10px] font-bold text-emerald-700">☁️ Tersimpan • {lastSavedAt}</span>
+              ) : (
+                <span className="text-[10px] font-semibold text-gray-400">Auto-save aktif</span>
+              )}
+            </button>
           </div>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1709,9 +1741,11 @@ export function IppReportWizard({
             type="button"
             onClick={handleSaveDraft}
             disabled={draftSaving}
-            className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
+            title="Simpan draf sekarang"
+            className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold hover:bg-emerald-100 disabled:opacity-50"
           >
-            {draftSaving ? '⏳' : '💾'} Draf
+            {draftSaving ? '⏳' : '💾'}
+            <span className="hidden sm:inline ml-1">Draf</span>
           </button>
           <button
             type="button"
@@ -1753,7 +1787,7 @@ export function IppReportWizard({
     </div>
   );
 
-  const bottomNavNode = (
+  const renderBottomNav = (navCtx: ReportWorkspaceBottomNavContext) => (
     <div className="flex items-center justify-between gap-2">
       {step === 1 ? (
         <button
@@ -1772,14 +1806,29 @@ export function IppReportWizard({
           ← Sebelumnya
         </button>
       )}
-      <button
-        type="button"
-        onClick={handleSaveDraft}
-        disabled={draftSaving}
-        className="px-3 py-2 rounded-xl bg-white border border-gray-200 text-gray-700 text-[11px] font-bold hover:bg-gray-50 disabled:opacity-50"
-      >
-        {draftSaving ? '⏳ Menyimpan...' : '💾 Simpan Draf'}
-      </button>
+      {navCtx.isDesktop ? (
+        <button
+          type="button"
+          onClick={navCtx.toggleDesktopPreview}
+          className={`px-3 py-2 rounded-xl text-xs font-bold border inline-flex items-center gap-1.5 transition-all ${
+            navCtx.showDesktopPreview
+              ? 'bg-slate-100 border-gray-200 text-gray-700 hover:bg-gray-200'
+              : 'bg-slate-900 border-slate-900 text-white hover:bg-slate-800'
+          }`}
+        >
+          <span>👁️</span>
+          <span>{navCtx.showDesktopPreview ? 'Tutup Preview' : 'Live Preview'}</span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={navCtx.openPreview}
+          className="px-3.5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 active:scale-95 text-white text-xs font-extrabold inline-flex items-center gap-1.5 transition-all"
+        >
+          <span>👁️</span>
+          <span>Preview</span>
+        </button>
+      )}
       {step < 4 ? (
         <button
           type="button"
@@ -1806,7 +1855,8 @@ export function IppReportWizard({
       <ReportWorkspaceLayout
         previewData={previewData}
         stickyHeader={stickyHeaderNode}
-        bottomNav={bottomNavNode}
+        bottomNav={renderBottomNav}
+        stepKey={step}
       >
         {uiNotice && (
           <div
@@ -1831,8 +1881,8 @@ export function IppReportWizard({
         {/* ================= STEP 1 ================= */}
         {step === 1 && (
           <div className="space-y-4">
-            {/* Bar Auto-Fill Preset & Toolbar Simbol */}
-            <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-3 space-y-2">
+            {/* Bar Auto-Fill Preset Cepat */}
+            <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-extrabold text-emerald-900">
                   ⚡ Auto-Fill Cepat Profil IPP:
@@ -1854,7 +1904,6 @@ export function IppReportWizard({
                   </button>
                 </div>
               </div>
-              <TechnicalSymbolBar compact />
             </div>
 
             {/* Nomor Laporan & Tanggal */}
@@ -2471,6 +2520,11 @@ export function IppReportWizard({
                   >
                     {sectionCompletion.konstruksi.filled}/{sectionCompletion.konstruksi.total}
                   </span>
+                  {!String(formData.lokasiPemasangan || '').trim() && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                      Lokasi kosong
+                    </span>
+                  )}
                 </div>
                 <span className="text-xs text-gray-500">{openSections.konstruksi ? '▲' : '▼'}</span>
               </button>
@@ -2563,8 +2617,6 @@ export function IppReportWizard({
         {/* ================= STEP 2 ================= */}
         {step === 2 && (
           <div className="space-y-4">
-            <TechnicalSymbolBar compact />
-
             {/* Pengukuran Tahanan Pembumian */}
             <div className="bg-white rounded-2xl border border-gray-200 p-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
@@ -2810,25 +2862,43 @@ export function IppReportWizard({
                     <div className="divide-y divide-gray-100">
                       {visibleItems.map((item) => {
                         const val = checklistResults[item.itemId] || 'BAIK';
+                        const isFault = val === 'TIDAK_BAIK';
+                        const hasRemarkText = Boolean(checklistRemarks[item.itemId]);
+                        const showRemarkInput = isFault || hasRemarkText || Boolean(expandedRemarks[item.itemId]);
                         return (
-                          <div key={item.itemId} className="p-3 space-y-2">
-                            <div className="flex items-start justify-between gap-2">
-                              <p className="text-xs font-semibold text-gray-800">
+                          <div
+                            key={item.itemId}
+                            className={`p-3 space-y-2 transition-colors ${
+                              isFault ? 'bg-red-50/40 border-l-4 border-l-red-500' : ''
+                            }`}
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-2">
+                              <p className="text-xs font-semibold text-gray-800 leading-snug">
                                 <span className="text-gray-400 font-mono mr-1.5">{item.itemId}</span>
                                 {item.description}
                               </p>
-                              <div className="flex gap-1 shrink-0">
+                              <div className="grid grid-cols-3 sm:inline-flex gap-1.5 w-full sm:w-auto shrink-0">
                                 {[
-                                  { k: 'BAIK', label: '√ Baik', cls: 'bg-emerald-600 text-white' },
-                                  { k: 'TIDAK_BAIK', label: '✕ Tidak', cls: 'bg-red-600 text-white' },
-                                  { k: 'NA', label: '- N/A', cls: 'bg-gray-600 text-white' },
+                                  { k: 'BAIK', label: '✓ Baik', cls: 'bg-emerald-600 text-white' },
+                                  { k: 'TIDAK_BAIK', label: '✕ Temuan', cls: 'bg-red-600 text-white' },
+                                  { k: 'NA', label: '— N/A', cls: 'bg-gray-600 text-white' },
                                 ].map((btn) => (
                                   <button
                                     key={btn.k}
                                     type="button"
-                                    onClick={() => setChecklistResults((prev) => ({ ...prev, [item.itemId]: btn.k as any }))}
-                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border ${
-                                      val === btn.k ? `${btn.cls} border-transparent` : 'bg-white text-gray-600 border-gray-200'
+                                    onClick={() => {
+                                      setChecklistResults((prev) => ({ ...prev, [item.itemId]: btn.k as any }));
+                                      if (btn.k === 'TIDAK_BAIK') {
+                                        setExpandedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
+                                        requestAnimationFrame(() => {
+                                          document.getElementById(`remark-ipp-${item.itemId}`)?.focus();
+                                        });
+                                      }
+                                    }}
+                                    className={`px-2.5 py-1.5 rounded-lg text-[10.5px] font-bold border text-center transition-colors ${
+                                      val === btn.k
+                                        ? `${btn.cls} border-transparent`
+                                        : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'
                                     }`}
                                   >
                                     {btn.label}
@@ -2836,17 +2906,43 @@ export function IppReportWizard({
                                 ))}
                               </div>
                             </div>
-                            <input
-                              type="text"
-                              value={checklistRemarks[item.itemId] || ''}
-                              onChange={(e) => {
-                                const v = formatTechnicalSymbolsLive(e.target.value);
-                                setEditedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
-                                setChecklistRemarks((prev) => ({ ...prev, [item.itemId]: v }));
-                              }}
-                              placeholder="Keterangan (opsional)..."
-                              className="w-full px-2.5 py-1.5 text-[11px] bg-gray-50 border border-gray-200 rounded-lg"
-                            />
+                            {showRemarkInput ? (
+                              <input
+                                id={`remark-ipp-${item.itemId}`}
+                                type="text"
+                                value={checklistRemarks[item.itemId] || ''}
+                                onChange={(e) => {
+                                  const v = formatTechnicalSymbolsLive(e.target.value);
+                                  setEditedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
+                                  setChecklistRemarks((prev) => ({ ...prev, [item.itemId]: v }));
+                                }}
+                                placeholder={
+                                  isFault
+                                    ? 'Jelaskan temuan / perbaikan yang diperlukan...'
+                                    : 'Keterangan tambahan (opsional)...'
+                                }
+                                className={`w-full px-2.5 py-1.5 text-[11px] rounded-lg border focus:outline-none ${
+                                  isFault
+                                    ? 'bg-white border-red-200 focus:border-red-400'
+                                    : 'bg-gray-50 border-gray-200 focus:border-emerald-400'
+                                }`}
+                              />
+                            ) : (
+                              <div className="flex justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpandedRemarks((prev) => ({ ...prev, [item.itemId]: true }));
+                                    requestAnimationFrame(() => {
+                                      document.getElementById(`remark-ipp-${item.itemId}`)?.focus();
+                                    });
+                                  }}
+                                  className="text-[10.5px] font-bold text-gray-400 hover:text-emerald-700 px-1.5 py-0.5 rounded"
+                                >
+                                  + Catatan
+                                </button>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -2861,8 +2957,6 @@ export function IppReportWizard({
         {/* ================= STEP 3 ================= */}
         {step === 3 && (
           <div className="space-y-4">
-            <TechnicalSymbolBar compact />
-
             {isNarrativeStale && (
               <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-amber-900">
@@ -2971,6 +3065,18 @@ export function IppReportWizard({
               accent="emerald"
               items={extraAttachments}
               onChange={setExtraAttachments}
+            />
+
+            <PayloadMeterBar
+              photos={photos}
+              bapAttachments={bapAttachments}
+              extraAttachments={extraAttachments}
+              skpPerusahaanImage={companySkpImage}
+              skpAhliImage={selectedInspector?.skpImageDataUrl}
+              onUpdatePhotos={setPhotos}
+              onUpdateBap={setBapAttachments}
+              onUpdateExtra={setExtraAttachments}
+              onNotice={showNotice}
             />
           </div>
         )}
@@ -3125,24 +3231,46 @@ export function IppReportWizard({
                 </div>
               )}
 
+              <PayloadMeterBar
+                photos={photos}
+                bapAttachments={bapAttachments}
+                extraAttachments={extraAttachments}
+                skpPerusahaanImage={companySkpImage}
+                skpAhliImage={selectedInspector?.skpImageDataUrl}
+                onUpdatePhotos={setPhotos}
+                onUpdateBap={setBapAttachments}
+                onUpdateExtra={setExtraAttachments}
+                onNotice={showNotice}
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
                 <button
                   type="button"
-                  disabled={exportingFormat !== null}
+                  disabled={exportingFormat !== null || offlineDocxLoading}
                   onClick={() => handleExport('docx')}
                   className="py-3.5 px-4 rounded-2xl bg-blue-600 text-white text-xs font-extrabold hover:bg-blue-700 disabled:opacity-50"
                 >
-                  {exportingFormat === 'docx' ? 'Membuat Word...' : '📝 Export Word (.docx)'}
+                  {exportingFormat === 'docx' ? 'Membuat Word...' : '📝 Export Word (.docx) + Drive'}
                 </button>
                 <button
                   type="button"
-                  disabled={exportingFormat !== null}
+                  disabled={exportingFormat !== null || offlineDocxLoading}
                   onClick={() => handleExport('pdf')}
                   className="py-3.5 px-4 rounded-2xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 disabled:opacity-50"
                 >
                   {exportingFormat === 'pdf' ? 'Membuat PDF Identik...' : '📄 Export PDF (Identik Word)'}
                 </button>
               </div>
+              <button
+                type="button"
+                disabled={exportingFormat !== null || offlineDocxLoading}
+                onClick={handleOfflineDocxDownload}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50"
+              >
+                {offlineDocxLoading
+                  ? '⏳ Menyusun file .docx langsung di perangkat...'
+                  : '📥 Unduh Word (.docx) Langsung (Offline / Tanpa Batas 4.2 MB)'}
+              </button>
             </div>
           </div>
         )}

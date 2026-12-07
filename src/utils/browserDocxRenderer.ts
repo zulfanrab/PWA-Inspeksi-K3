@@ -2,7 +2,13 @@
 import PizZip from 'pizzip';
 import Docxtemplater from 'docxtemplater';
 import { renderAsync } from 'docx-preview';
-import { injectBapLoopIntoDocumentXml } from './reportTemplatePayload';
+import { saveAs } from 'file-saver';
+import {
+  buildTemplateRenderData,
+  injectBapLoopIntoDocumentXml,
+  type ReportPreviewData,
+} from './reportTemplatePayload';
+import { loadCachedDocxTemplate } from './docxTemplateCache';
 
 const MODULE_NAME = 'open-xml-templating/docxtemplater-image-module';
 const dimensionCache = new Map<string, [number, number]>();
@@ -263,12 +269,10 @@ class BrowserDocxImageModule {
   }
 }
 
-export async function renderFilledDocxIntoElement(
+export async function buildFilledDocxBlob(
   templateBuffer: ArrayBuffer,
-  templateData: Record<string, any>,
-  bodyTarget: HTMLElement,
-  styleTarget: HTMLElement
-): Promise<void> {
+  templateData: Record<string, any>
+): Promise<Blob> {
   // 1. Pre-load dimensi gambar agar rasio aspek gambar pas saat doc.render berjalan sinkron
   const allImages = collectBase64Strings(templateData);
   await preloadImageDimensions(allImages);
@@ -288,9 +292,21 @@ export async function renderFilledDocxIntoElement(
   });
 
   doc.render(templateData);
-  const blob = doc.toBlob({ compression: 'STORE' });
+  const rawBlob = doc.toBlob({ compression: 'DEFLATE' });
+  return new Blob([rawBlob], {
+    type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  });
+}
 
-  // 3. Render ke staging off-screen lebih dulu agar UI visible tidak berkedip/lompat ke halaman 1
+export async function renderFilledDocxIntoElement(
+  templateBuffer: ArrayBuffer,
+  templateData: Record<string, any>,
+  bodyTarget: HTMLElement,
+  styleTarget: HTMLElement
+): Promise<void> {
+  const blob = await buildFilledDocxBlob(templateBuffer, templateData);
+
+  // Render ke staging off-screen lebih dulu agar UI visible tidak berkedip/lompat ke halaman 1
   const stagingBody = document.createElement('div');
   const stagingStyle = document.createElement('div');
   await renderAsync(blob, stagingBody, stagingStyle, {
@@ -307,4 +323,82 @@ export async function renderFilledDocxIntoElement(
 
   styleTarget.replaceChildren(...Array.from(stagingStyle.childNodes));
   bodyTarget.replaceChildren(...Array.from(stagingBody.childNodes));
+}
+
+async function resolveDrivePhotoForOfflineDocx(
+  driveFileId: string,
+  apiBase: string
+): Promise<string | null> {
+  try {
+    if (!navigator.onLine) return null;
+    const res = await fetch(`${apiBase}/api/photo-proxy?fileId=${encodeURIComponent(driveFileId)}`);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    return await new Promise<string>((resolve) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => resolve('');
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadOfflineReportDocx({
+  typeCode,
+  previewData,
+  apiBase,
+  fileName,
+}: {
+  typeCode: string;
+  previewData: ReportPreviewData;
+  apiBase: string;
+  fileName?: string;
+}): Promise<string> {
+  const tpl = await loadCachedDocxTemplate(typeCode, apiBase);
+  if (!tpl.buffer) {
+    throw new Error(
+      tpl.error ||
+        `Master Template Word untuk ${typeCode} belum tersimpan di cache offline. Hubungkan internet sekali saja atau unggah template di Admin Panel.`
+    );
+  }
+
+  const resolvedMediaMap: Record<string, string> = {};
+  const remotePhotos = [
+    ...previewData.gridPhotos,
+    ...(previewData.jointPhoto ? [previewData.jointPhoto] : []),
+  ].filter((p) => !p.dataUrl && p.driveFileId);
+
+  if (remotePhotos.length > 0 && navigator.onLine) {
+    const resolvedPairs = await Promise.all(
+      remotePhotos.map(async (p) => {
+        const dataUrl = p.driveFileId
+          ? await resolveDrivePhotoForOfflineDocx(p.driveFileId, apiBase)
+          : null;
+        return [p.id, dataUrl] as const;
+      })
+    );
+    resolvedPairs.forEach(([id, url]) => {
+      if (url && url.includes('base64,')) resolvedMediaMap[id] = url;
+    });
+  }
+
+  const renderPayload = buildTemplateRenderData(previewData, {
+    includeMedia: true,
+    resolvedMediaMap,
+  });
+  const blob = await buildFilledDocxBlob(tpl.buffer, renderPayload);
+
+  const safeBase = String(
+    fileName ||
+      `Laporan_${typeCode}_${previewData.reportNumber || previewData.generalData.companyName || 'K3'}`
+  )
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_|_$/g, '');
+  const finalName = safeBase.toLowerCase().endsWith('.docx') ? safeBase : `${safeBase}.docx`;
+  saveAs(blob, finalName);
+  return finalName;
 }
